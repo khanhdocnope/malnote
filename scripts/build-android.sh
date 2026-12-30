@@ -15,9 +15,12 @@ SO="$(find . -path '*aarch64-linux-android/release/libnote_core.so' | head -n 1)
 mkdir -p android/app/src/main/jniLibs/arm64-v8a
 cp "$SO" android/app/src/main/jniLibs/arm64-v8a/libnote_core.so
 
-cargo install uniffi_bindgen --version "^0.28" || true
+cargo install uniffi --version "^0.28" --features cli || true
+# Generate from a host-arch build (the arm64 .so cannot be dlopen'ed on x86 hosts)
+cargo build --release --manifest-path rust/note_core/Cargo.toml
+HOST_SO="$(find rust -name 'libnote_core.so' -not -path '*aarch64*' | head -n 1)"
 uniffi-bindgen generate \
-  --library android/app/src/main/jniLibs/arm64-v8a/libnote_core.so \
+  --library "$HOST_SO" \
   --language kotlin \
   --out-dir android/app/src/main/java
 
