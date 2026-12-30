@@ -70,10 +70,11 @@ jobs:
           ./target/release/uniffi-bindgen generate \
             --library target/release/libnote_core.so \
             --language kotlin \
-            --out-dir ../../android/app/src/main/java
+            --out-dir "$GITHUB_WORKSPACE/android/app/src/main/java"
           echo "--- generated kotlin files ---"
-          find ../../android/app/src/main/java/uniffi -type f 2>/dev/null || true
-          grep -R "^package" ../../android/app/src/main/java/uniffi 2>/dev/null | head -5 || true
+          find "$GITHUB_WORKSPACE/android/app/src/main/java/uniffi" -type f 2>/dev/null || true
+          grep -R "^package" "$GITHUB_WORKSPACE/android/app/src/main/java/uniffi" 2>/dev/null | head -5 || true
+          test -n "$(find "$GITHUB_WORKSPACE/android/app/src/main/java/uniffi" -name '*.kt' 2>/dev/null | head -n 1)"
 
       - name: Setup Gradle 8.9
         uses: gradle/actions/setup-gradle@v4
