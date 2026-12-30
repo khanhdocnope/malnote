@@ -62,16 +62,15 @@ jobs:
         run: |
           # Bindings must be generated from a HOST-arch build of the library:
           # uniffi-bindgen dlopens it, and the arm64 .so cannot load on x86_64 CI.
-          # The bindgen binary itself is built in-project (uniffi-bindgen.rs).
-          cargo build --release --manifest-path rust/note_core/Cargo.toml
-          HOST_SO="$(find rust -name 'libnote_core.so' -not -path '*aarch64*' | head -n 1)"
-          BINDGEN="$(find rust -name 'uniffi-bindgen' -type f -not -path '*aarch64*' | head -n 1)"
-          echo "host library: $HOST_SO"
-          echo "bindgen: $BINDGEN"
-          "$BINDGEN" generate \
-            --library "$HOST_SO" \
+          # The bindgen binary itself is built in-project (uniffi-bindgen.rs),
+          # and library mode must run inside the crate dir (cargo metadata).
+          cd rust/note_core
+          cargo build --release
+          ls -la target/release/libnote_core.so target/release/uniffi-bindgen
+          ./target/release/uniffi-bindgen generate \
+            --library target/release/libnote_core.so \
             --language kotlin \
-            --out-dir android/app/src/main/java
+            --out-dir ../../android/app/src/main/java
 
       - name: Setup Gradle 8.9
         uses: gradle/actions/setup-gradle@v4
