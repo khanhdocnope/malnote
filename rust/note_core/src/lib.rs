@@ -774,7 +774,7 @@ impl NoteCore {
         Self::apply_text(&conn, &note_id, &page_id, &next_text).map(Some)
     }
 
-    /// Export one note as a `.mnote` ZIP: manifest.json + note.json + media/*.
+    /// Export one note as a `.mnote` ZIP: manifest.json + note.json + media files.
     /// Written as a stream so large media never sits in RAM at once.
     pub fn export_mnote(&self, note_id: String, dest_path: String) -> NoteResult<()> {
         let detail = self.get_note(note_id.clone())?;
