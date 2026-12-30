@@ -515,7 +515,7 @@ fun EditorScreen(
                                             onDrag = { change, _ -> currentStroke = currentStroke + change.position },
                                             onDragEnd = {
                                                 if (currentStroke.isNotEmpty()) {
-                                                    strokes = strokes + currentStroke
+                                                    strokes = strokes + listOf(currentStroke)
                                                     currentStroke = emptyList()
                                                     val pid = currentPage?.id
                                                     if (pid != null) {
@@ -532,7 +532,8 @@ fun EditorScreen(
                                         )
                                     },
                             ) {
-                                val all = if (currentStroke.isEmpty()) strokes else strokes + currentStroke
+                                val all: List<List<Offset>> =
+                                    if (currentStroke.isEmpty()) strokes else strokes + listOf(currentStroke)
                                 all.forEach { stroke ->
                                     if (stroke.size > 1) {
                                         val path = Path().apply {
@@ -712,7 +713,7 @@ fun EditorScreen(
                 onPickImage = {
                     showAttach = false
                     photoLauncher.launch(
-                        ActivityResultContracts.PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                        ActivityResultContracts.PickVisualMedia.PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
                     )
                 },
                 onCamera = {
