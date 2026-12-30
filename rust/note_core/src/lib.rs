@@ -1,0 +1,1014 @@
+//! MalNote core engine.
+//!
+//! SQLite (WAL + FTS5) storage for notes/pages/tags/attachments, exposed to
+//! Kotlin over UniFFI. Media bytes never cross the FFI boundary: attachments
+//! are files under `media_dir`, the DB only stores their file names.
+
+pub mod models;
+pub use models::*;
+
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use rusqlite::{params, params_from_iter, Connection};
+use rusqlite::types::Value;
+
+uniffi::setup_scaffolding!();
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn new_id() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
+const SCHEMA: &str = "
+PRAGMA journal_mode=WAL;
+PRAGMA synchronous=NORMAL;
+PRAGMA foreign_keys=ON;
+PRAGMA cache_size=-2000;
+PRAGMA temp_store=MEMORY;
+
+CREATE TABLE IF NOT EXISTS folders (
+    id         TEXT PRIMARY KEY,
+    parent_id  TEXT,
+    name       TEXT NOT NULL,
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS notes (
+    id          TEXT PRIMARY KEY,
+    folder_id   TEXT,
+    title       TEXT NOT NULL DEFAULT '',
+    is_starred  INTEGER NOT NULL DEFAULT 0,
+    is_deleted  INTEGER NOT NULL DEFAULT 0,
+    page_count  INTEGER NOT NULL DEFAULT 0,
+    template    TEXT NOT NULL DEFAULT 'blank',
+    created_at  INTEGER NOT NULL,
+    updated_at  INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_notes_updated ON notes(updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_notes_folder  ON notes(folder_id, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS pages (
+    id           TEXT PRIMARY KEY,
+    note_id      TEXT NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
+    page_index   INTEGER NOT NULL,
+    body_text    TEXT NOT NULL DEFAULT '',
+    strokes_json TEXT,
+    updated_at   INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_pages_note ON pages(note_id, page_index);
+
+CREATE TABLE IF NOT EXISTS attachments (
+    id          TEXT PRIMARY KEY,
+    note_id     TEXT NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
+    page_id     TEXT,
+    kind        TEXT NOT NULL,
+    rel_path    TEXT NOT NULL,
+    mime        TEXT NOT NULL DEFAULT '',
+    size_bytes  INTEGER NOT NULL DEFAULT 0,
+    width       INTEGER NOT NULL DEFAULT 0,
+    height      INTEGER NOT NULL DEFAULT 0,
+    duration_ms INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_attachments_note ON attachments(note_id);
+
+CREATE TABLE IF NOT EXISTS tags (
+    id   TEXT PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE
+);
+
+CREATE TABLE IF NOT EXISTS note_tags (
+    note_id TEXT NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
+    tag_id  TEXT NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
+    PRIMARY KEY (note_id, tag_id)
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS notes_fts USING fts5(
+    title, body_text, note_id UNINDEXED
+);
+";
+
+#[derive(uniffi::Object)]
+pub struct NoteCore {
+    db: Mutex<Connection>,
+    media_dir: PathBuf,
+    /// note_id -> stack of (page_id, previous body_text)
+    undo_stack: Mutex<HashMap<String, Vec<(String, String)>>>,
+    redo_stack: Mutex<HashMap<String, Vec<(String, String)>>>,
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers (not exported)
+// ---------------------------------------------------------------------------
+
+impl NoteCore {
+    fn lock(&self) -> NoteResult<std::sync::MutexGuard<'_, Connection>> {
+        self.db
+            .lock()
+            .map_err(|_| NoteError::Db { msg: "db mutex poisoned".into() })
+    }
+
+    fn ensure_note(conn: &Connection, note_id: &str) -> NoteResult<()> {
+        let exists: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM notes WHERE id=?1 AND is_deleted=0)",
+            params![note_id],
+            |r| r.get(0),
+        )?;
+        if exists { Ok(()) } else {
+            Err(NoteError::NotFound { msg: format!("note {note_id}") })
+        }
+    }
+
+    fn refresh_page_count(conn: &Connection, note_id: &str) -> NoteResult<()> {
+        conn.execute(
+            "UPDATE notes SET page_count=(SELECT COUNT(*) FROM pages WHERE note_id=?1) WHERE id=?1",
+            params![note_id],
+        )?;
+        Ok(())
+    }
+
+    fn rebuild_fts(conn: &Connection, note_id: &str) -> NoteResult<()> {
+        let title: String = conn.query_row(
+            "SELECT title FROM notes WHERE id=?1", params![note_id], |r| r.get(0))?;
+        let mut stmt = conn.prepare(
+            "SELECT body_text FROM pages WHERE note_id=?1 ORDER BY page_index")?;
+        let body: String = stmt
+            .query_map(params![note_id], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(NoteError::from)?
+            .join("\n");
+        drop(stmt);
+        conn.execute("DELETE FROM notes_fts WHERE note_id=?1", params![note_id])?;
+        conn.execute(
+            "INSERT INTO notes_fts(title, body_text, note_id) VALUES (?1, ?2, ?3)",
+            params![title, body, note_id],
+        )?;
+        Ok(())
+    }
+
+    fn page_by_id(conn: &Connection, page_id: &str) -> NoteResult<PageDto> {
+        conn.query_row(
+            "SELECT id, note_id, page_index, body_text, strokes_json, updated_at \
+             FROM pages WHERE id=?1",
+            params![page_id],
+            |r| Ok(PageDto {
+                id: r.get(0)?,
+                note_id: r.get(1)?,
+                page_index: r.get(2)?,
+                body_text: r.get(3)?,
+                strokes_json: r.get(4)?,
+                updated_at: r.get(5)?,
+            }),
+        )
+        .map_err(|e| match e {
+            rusqlite::Error::QueryReturnedNoRows =>
+                NoteError::NotFound { msg: format!("page {page_id}") },
+            other => other.into(),
+        })
+    }
+
+    /// Write text without touching the undo stacks; also derives the note
+    /// title from the first line of page 0.
+    fn apply_text(
+        conn: &Connection,
+        note_id: &str,
+        page_id: &str,
+        text: &str,
+    ) -> NoteResult<PageDto> {
+        let now = now_ms();
+        conn.execute(
+            "UPDATE pages SET body_text=?1, updated_at=?2 WHERE id=?3 AND note_id=?4",
+            params![text, now, page_id, note_id],
+        )?;
+        let page_index: i64 = conn.query_row(
+            "SELECT page_index FROM pages WHERE id=?1", params![page_id], |r| r.get(0))?;
+        if page_index == 0 {
+            if let Some(first) = text.lines().find(|l| !l.trim().is_empty()) {
+                let title: String = first.trim().chars().take(120).collect();
+                conn.execute(
+                    "UPDATE notes SET title=?1 WHERE id=?2", params![title, note_id])?;
+            }
+        }
+        conn.execute(
+            "UPDATE notes SET updated_at=?1 WHERE id=?2", params![now, note_id])?;
+        Self::rebuild_fts(conn, note_id)?;
+        Self::page_by_id(conn, page_id)
+    }
+
+    fn sanitize_fts_query(query: &str) -> String {
+        query
+            .split_whitespace()
+            .map(|t| t.trim_matches(|c: char| !c.is_alphanumeric() && c != '_'))
+            .filter(|t| !t.is_empty())
+            .map(|t| format!("\"{t}\"*"))
+            .collect::<Vec<_>>()
+            .join(" AND ")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Exported FFI surface
+// ---------------------------------------------------------------------------
+
+#[uniffi::export]
+impl NoteCore {
+    #[uniffi::constructor]
+    pub fn new(db_path: String, media_dir: String) -> NoteResult<Arc<Self>> {
+        let media_dir = PathBuf::from(&media_dir);
+        std::fs::create_dir_all(&media_dir)?;
+        if let Some(parent) = Path::new(&db_path).parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let conn = Connection::open(&db_path)?;
+        conn.execute_batch(SCHEMA)?;
+        Ok(Arc::new(Self {
+            db: Mutex::new(conn),
+            media_dir,
+            undo_stack: Mutex::new(HashMap::new()),
+            redo_stack: Mutex::new(HashMap::new()),
+        }))
+    }
+
+    pub fn create_note(
+        &self,
+        folder_id: Option<String>,
+        title: String,
+    ) -> NoteResult<String> {
+        let conn = self.lock()?;
+        let id = new_id();
+        let now = now_ms();
+        conn.execute(
+            "INSERT INTO notes(id, folder_id, title, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?4)",
+            params![id, folder_id, title.trim(), now],
+        )?;
+        let page_id = new_id();
+        conn.execute(
+            "INSERT INTO pages(id, note_id, page_index, body_text, updated_at)
+             VALUES (?1, ?2, 0, '', ?3)",
+            params![page_id, id, now],
+        )?;
+        Self::refresh_page_count(&conn, &id)?;
+        Self::rebuild_fts(&conn, &id)?;
+        Ok(id)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn list_notes(
+        &self,
+        folder_id: Option<String>,
+        query: Option<String>,
+        tag_id: Option<String>,
+        sort_field: SortField,
+        direction: SortDirection,
+        cursor_value: Option<String>,
+        cursor_id: Option<String>,
+        limit: i64,
+    ) -> NoteResult<ListResult> {
+        let conn = self.lock()?;
+        let sort_col = match sort_field {
+            SortField::UpdatedAt => "updated_at",
+            SortField::CreatedAt => "created_at",
+            SortField::Title => "title",
+        };
+        let dir_sql = match direction {
+            SortDirection::Asc => "ASC",
+            SortDirection::Desc => "DESC",
+        };
+        let cmp = match direction {
+            SortDirection::Asc => ">",
+            SortDirection::Desc => "<",
+        };
+
+        let build = |with_cursor: bool| -> (String, Vec<Value>) {
+            let mut conds: Vec<String> = vec!["notes.is_deleted=0".to_string()];
+            let mut values: Vec<Value> = Vec::new();
+            if let Some(fid) = &folder_id {
+                conds.push("notes.folder_id=?".to_string());
+                values.push(Value::Text(fid.clone()));
+            }
+            if let Some(q) = query.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                conds.push(
+                    "notes.id IN (SELECT note_id FROM notes_fts WHERE notes_fts MATCH ?)"
+                        .to_string(),
+                );
+                values.push(Value::Text(Self::sanitize_fts_query(q)));
+            }
+            if let Some(tid) = &tag_id {
+                conds.push(
+                    "EXISTS(SELECT 1 FROM note_tags nt WHERE nt.note_id=notes.id AND nt.tag_id=?)"
+                        .to_string(),
+                );
+                values.push(Value::Text(tid.clone()));
+            }
+            if with_cursor {
+                if let (Some(cv), Some(cid)) = (&cursor_value, &cursor_id) {
+                    conds.push(format!(
+                        "({sort_col} {cmp} ? OR ({sort_col} = ? AND notes.id {cmp} ?))"
+                    ));
+                    values.push(Value::Text(cv.clone()));
+                    values.push(Value::Text(cv.clone()));
+                    values.push(Value::Text(cid.clone()));
+                }
+            }
+            (conds.join(" AND "), values)
+        };
+
+        let (where_total, total_values) = build(false);
+        let total: i64 = conn.query_row(
+            &format!("SELECT COUNT(*) FROM notes WHERE {where_total}"),
+            params_from_iter(total_values),
+            |r| r.get(0),
+        )?;
+
+        let (where_sql, mut values) = build(true);
+        values.push(Value::Integer(limit.max(1)));
+        let sql = format!(
+            "SELECT notes.id, notes.title, notes.folder_id, notes.is_starred, \
+                    notes.page_count, notes.created_at, notes.updated_at, \
+                    (SELECT p.id FROM pages p WHERE p.note_id=notes.id ORDER BY p.page_index LIMIT 1), \
+                    (SELECT substr(p.body_text, 1, 240) FROM pages p WHERE p.note_id=notes.id ORDER BY p.page_index LIMIT 1) \
+             FROM notes WHERE {where_sql} \
+             ORDER BY {sort_col} {dir_sql}, notes.id {dir_sql} LIMIT ?"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let items: Vec<NoteSummary> = stmt
+            .query_map(params_from_iter(values), |r| {
+                Ok(NoteSummary {
+                    id: r.get(0)?,
+                    title: r.get(1)?,
+                    folder_id: r.get(2)?,
+                    is_starred: r.get::<_, i64>(3)? != 0,
+                    page_count: r.get(4)?,
+                    created_at: r.get(5)?,
+                    updated_at: r.get(6)?,
+                    thumb_page_id: r.get(7)?,
+                    preview_text: r.get::<_, Option<String>>(8)?.unwrap_or_default(),
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let has_more = (items.len() as i64) < total;
+        Ok(ListResult { items, total, has_more })
+    }
+
+    pub fn count_notes(&self, folder_id: Option<String>) -> NoteResult<i64> {
+        let conn = self.lock()?;
+        match folder_id {
+            Some(fid) => conn.query_row(
+                "SELECT COUNT(*) FROM notes WHERE is_deleted=0 AND folder_id=?1",
+                params![fid], |r| r.get(0)).map_err(Into::into),
+            None => conn.query_row(
+                "SELECT COUNT(*) FROM notes WHERE is_deleted=0",
+                [], |r| r.get::<_, i64>(0)).map_err(Into::into),
+        }
+    }
+
+    pub fn get_note(&self, note_id: String) -> NoteResult<NoteDetail> {
+        let conn = self.lock()?;
+        Self::ensure_note(&conn, &note_id)?;
+        let mut detail: NoteDetail = conn.query_row(
+            "SELECT id, title, folder_id, is_starred, template, page_count, created_at, updated_at \
+             FROM notes WHERE id=?1",
+            params![note_id],
+            |r| Ok(NoteDetail {
+                id: r.get(0)?,
+                title: r.get(1)?,
+                folder_id: r.get(2)?,
+                is_starred: r.get::<_, i64>(3)? != 0,
+                template: r.get(4)?,
+                page_count: r.get(5)?,
+                created_at: r.get(6)?,
+                updated_at: r.get(7)?,
+                pages: Vec::new(),
+                attachments: Vec::new(),
+                tags: Vec::new(),
+            }),
+        )?;
+        {
+            let mut stmt = conn.prepare(
+                "SELECT id, note_id, page_index, body_text, strokes_json, updated_at \
+                 FROM pages WHERE note_id=?1 ORDER BY page_index")?;
+            detail.pages = stmt.query_map(params![note_id], |r| Ok(PageDto {
+                id: r.get(0)?, note_id: r.get(1)?, page_index: r.get(2)?,
+                body_text: r.get(3)?, strokes_json: r.get(4)?, updated_at: r.get(5)?,
+            }))?.collect::<Result<Vec<_>, _>>()?;
+        }
+        {
+            let mut stmt = conn.prepare(
+                "SELECT id, note_id, page_id, kind, rel_path, mime, size_bytes, width, height, duration_ms \
+                 FROM attachments WHERE note_id=?1 ORDER BY rowid")?;
+            detail.attachments = stmt.query_map(params![note_id], |r| Ok(AttachmentDto {
+                id: r.get(0)?, note_id: r.get(1)?, page_id: r.get(2)?, kind: r.get(3)?,
+                rel_path: r.get(4)?, mime: r.get(5)?, size_bytes: r.get(6)?,
+                width: r.get(7)?, height: r.get(8)?, duration_ms: r.get(9)?,
+            }))?.collect::<Result<Vec<_>, _>>()?;
+        }
+        {
+            let mut stmt = conn.prepare(
+                "SELECT t.id, t.name FROM tags t JOIN note_tags nt ON nt.tag_id=t.id \
+                 WHERE nt.note_id=?1 ORDER BY t.name")?;
+            detail.tags = stmt.query_map(params![note_id], |r| Ok(TagDto {
+                id: r.get(0)?, name: r.get(1)?,
+            }))?.collect::<Result<Vec<_>, _>>()?;
+        }
+        Ok(detail)
+    }
+
+    pub fn get_page(&self, note_id: String, page_index: i64) -> NoteResult<PageDto> {
+        let conn = self.lock()?;
+        Self::ensure_note(&conn, &note_id)?;
+        conn.query_row(
+            "SELECT id, note_id, page_index, body_text, strokes_json, updated_at \
+             FROM pages WHERE note_id=?1 AND page_index=?2",
+            params![note_id, page_index],
+            |r| Ok(PageDto {
+                id: r.get(0)?, note_id: r.get(1)?, page_index: r.get(2)?,
+                body_text: r.get(3)?, strokes_json: r.get(4)?, updated_at: r.get(5)?,
+            }),
+        )
+        .map_err(|e| match e {
+            rusqlite::Error::QueryReturnedNoRows =>
+                NoteError::NotFound { msg: format!("page {page_index} of {note_id}") },
+            other => other.into(),
+        })
+    }
+
+    pub fn save_page_text(
+        &self,
+        note_id: String,
+        page_id: String,
+        text: String,
+    ) -> NoteResult<PageDto> {
+        let current = {
+            let conn = self.lock()?;
+            Self::ensure_note(&conn, &note_id)?;
+            Self::page_by_id(&conn, &page_id)?
+        };
+        if current.body_text == text {
+            return Ok(current);
+        }
+        if let Ok(mut stacks) = self.undo_stack.lock() {
+            let stack = stacks.entry(note_id.clone()).or_default();
+            stack.push((page_id.clone(), current.body_text.clone()));
+            if stack.len() > 50 {
+                stack.remove(0);
+            }
+        }
+        if let Ok(mut stacks) = self.redo_stack.lock() {
+            stacks.remove(&note_id);
+        }
+        let conn = self.lock()?;
+        Self::apply_text(&conn, &note_id, &page_id, &text)
+    }
+
+    /// Persist freehand strokes (JSON) for a page without touching body_text.
+    pub fn save_page_strokes(
+        &self,
+        note_id: String,
+        page_id: String,
+        strokes_json: String,
+    ) -> NoteResult<PageDto> {
+        let conn = self.lock()?;
+        Self::ensure_note(&conn, &note_id)?;
+        let now = now_ms();
+        conn.execute(
+            "UPDATE pages SET strokes_json=?1, updated_at=?2 WHERE id=?3 AND note_id=?4",
+            params![strokes_json, now, page_id, note_id],
+        )?;
+        conn.execute(
+            "UPDATE notes SET updated_at=?1 WHERE id=?2",
+            params![now, note_id],
+        )?;
+        Self::page_by_id(&conn, &page_id)
+    }
+
+    pub fn add_page(&self, note_id: String) -> NoteResult<PageDto> {
+        let conn = self.lock()?;
+        Self::ensure_note(&conn, &note_id)?;
+        let next: i64 = conn.query_row(
+            "SELECT COALESCE(MAX(page_index), -1)+1 FROM pages WHERE note_id=?1",
+            params![note_id], |r| r.get(0))?;
+        let id = new_id();
+        let now = now_ms();
+        conn.execute(
+            "INSERT INTO pages(id, note_id, page_index, body_text, updated_at)
+             VALUES (?1, ?2, ?3, '', ?4)",
+            params![id, note_id, next, now],
+        )?;
+        Self::refresh_page_count(&conn, &note_id)?;
+        Self::page_by_id(&conn, &id)
+    }
+
+    pub fn delete_page(&self, page_id: String) -> NoteResult<()> {
+        let conn = self.lock()?;
+        let note_id: String = conn.query_row(
+            "SELECT note_id FROM pages WHERE id=?1", params![page_id], |r| r.get(0))
+            .map_err(|_| NoteError::NotFound { msg: format!("page {page_id}") })?;
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM pages WHERE note_id=?1", params![note_id], |r| r.get(0))?;
+        if count <= 1 {
+            return Err(NoteError::Invalid { msg: "cannot delete the last page".into() });
+        }
+        conn.execute("DELETE FROM pages WHERE id=?1", params![page_id])?;
+        let mut stmt = conn.prepare(
+            "SELECT id FROM pages WHERE note_id=?1 ORDER BY page_index")?;
+        let ids: Vec<String> = stmt.query_map(params![note_id], |r| r.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+        for (i, pid) in ids.iter().enumerate() {
+            conn.execute(
+                "UPDATE pages SET page_index=?1 WHERE id=?2",
+                params![i as i64, pid],
+            )?;
+        }
+        Self::refresh_page_count(&conn, &note_id)?;
+        Self::rebuild_fts(&conn, &note_id)?;
+        Ok(())
+    }
+
+    pub fn reorder_pages(
+        &self,
+        note_id: String,
+        ordered_page_ids: Vec<String>,
+    ) -> NoteResult<()> {
+        let conn = self.lock()?;
+        Self::ensure_note(&conn, &note_id)?;
+        let mut stmt = conn.prepare(
+            "SELECT id FROM pages WHERE note_id=?1 ORDER BY page_index")?;
+        let mut existing: Vec<String> = stmt.query_map(params![note_id], |r| r.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+        let mut incoming = ordered_page_ids.clone();
+        existing.sort();
+        incoming.sort();
+        if existing != incoming {
+            return Err(NoteError::Invalid {
+                msg: "page ids do not match the note".into(),
+            });
+        }
+        for (i, pid) in ordered_page_ids.iter().enumerate() {
+            conn.execute(
+                "UPDATE pages SET page_index=?1 WHERE id=?2 AND note_id=?3",
+                params![i as i64, pid, note_id],
+            )?;
+        }
+        conn.execute(
+            "UPDATE notes SET updated_at=?1 WHERE id=?2",
+            params![now_ms(), note_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_starred(&self, note_id: String, starred: bool) -> NoteResult<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "UPDATE notes SET is_starred=?1, updated_at=?2 WHERE id=?3",
+            params![starred as i64, now_ms(), note_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_template(&self, note_id: String, template: String) -> NoteResult<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "UPDATE notes SET template=?1, updated_at=?2 WHERE id=?3",
+            params![template, now_ms(), note_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn move_to_folder(
+        &self,
+        note_id: String,
+        folder_id: Option<String>,
+    ) -> NoteResult<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "UPDATE notes SET folder_id=?1, updated_at=?2 WHERE id=?3",
+            params![folder_id, now_ms(), note_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn soft_delete(&self, note_id: String) -> NoteResult<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "UPDATE notes SET is_deleted=1, updated_at=?1 WHERE id=?2",
+            params![now_ms(), note_id],
+        )?;
+        conn.execute("DELETE FROM notes_fts WHERE note_id=?1", params![note_id])?;
+        Ok(())
+    }
+
+    pub fn create_folder(
+        &self,
+        name: String,
+        parent_id: Option<String>,
+    ) -> NoteResult<String> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(NoteError::Invalid { msg: "folder name is empty".into() });
+        }
+        let conn = self.lock()?;
+        let id = new_id();
+        let now = now_ms();
+        conn.execute(
+            "INSERT INTO folders(id, parent_id, name, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?4)",
+            params![id, parent_id, trimmed, now],
+        )?;
+        Ok(id)
+    }
+
+    pub fn list_folders(&self) -> NoteResult<Vec<FolderDto>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, parent_id, name, sort_order, created_at, updated_at \
+             FROM folders ORDER BY sort_order, name")?;
+        let rows = stmt.query_map([], |r| Ok(FolderDto {
+            id: r.get(0)?, parent_id: r.get(1)?, name: r.get(2)?,
+            sort_order: r.get(3)?, created_at: r.get(4)?, updated_at: r.get(5)?,
+        }))?.collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn create_tag(&self, name: String) -> NoteResult<String> {
+        let trimmed = name.trim().to_lowercase();
+        if trimmed.is_empty() {
+            return Err(NoteError::Invalid { msg: "tag name is empty".into() });
+        }
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT OR IGNORE INTO tags(id, name) VALUES (?1, ?2)",
+            params![new_id(), trimmed],
+        )?;
+        let id: String = conn.query_row(
+            "SELECT id FROM tags WHERE name=?1", params![trimmed], |r| r.get(0))?;
+        Ok(id)
+    }
+
+    pub fn list_tags(&self) -> NoteResult<Vec<TagDto>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare("SELECT id, name FROM tags ORDER BY name")?;
+        let rows = stmt.query_map([], |r| Ok(TagDto { id: r.get(0)?, name: r.get(1)? }))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn set_tags(&self, note_id: String, tag_ids: Vec<String>) -> NoteResult<()> {
+        let conn = self.lock()?;
+        Self::ensure_note(&conn, &note_id)?;
+        conn.execute("DELETE FROM note_tags WHERE note_id=?1", params![note_id])?;
+        for tid in &tag_ids {
+            conn.execute(
+                "INSERT OR IGNORE INTO note_tags(note_id, tag_id) VALUES (?1, ?2)",
+                params![note_id, tid],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn search_notes(
+        &self,
+        query: String,
+        limit: i64,
+        offset: i64,
+    ) -> NoteResult<Vec<NoteSummary>> {
+        let expr = Self::sanitize_fts_query(&query);
+        if expr.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT n.id, n.title, n.folder_id, n.is_starred, n.page_count, \
+                    n.created_at, n.updated_at, \
+                    (SELECT p.id FROM pages p WHERE p.note_id=n.id ORDER BY p.page_index LIMIT 1), \
+                    (SELECT substr(p.body_text, 1, 240) FROM pages p WHERE p.note_id=n.id ORDER BY p.page_index LIMIT 1) \
+             FROM notes_fts f JOIN notes n ON n.id=f.note_id \
+             WHERE notes_fts MATCH ?1 AND n.is_deleted=0 \
+             ORDER BY n.updated_at DESC LIMIT ?2 OFFSET ?3",
+        )?;
+        let rows = stmt.query_map(
+            params![expr, limit.max(1), offset.max(0)],
+            |r| Ok(NoteSummary {
+                id: r.get(0)?, title: r.get(1)?, folder_id: r.get(2)?,
+                is_starred: r.get::<_, i64>(3)? != 0, page_count: r.get(4)?,
+                created_at: r.get(5)?, updated_at: r.get(6)?, thumb_page_id: r.get(7)?,
+                preview_text: r.get::<_, Option<String>>(8)?.unwrap_or_default(),
+            }),
+        )?.collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn add_attachment(
+        &self,
+        note_id: String,
+        page_id: Option<String>,
+        kind: String,
+        rel_path: String,
+        mime: String,
+        size_bytes: i64,
+        width: i64,
+        height: i64,
+        duration_ms: Option<i64>,
+    ) -> NoteResult<String> {
+        let conn = self.lock()?;
+        Self::ensure_note(&conn, &note_id)?;
+        let id = new_id();
+        conn.execute(
+            "INSERT INTO attachments(id, note_id, page_id, kind, rel_path, mime, \
+             size_bytes, width, height, duration_ms) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![id, note_id, page_id, kind, rel_path, mime, size_bytes, width, height, duration_ms],
+        )?;
+        Ok(id)
+    }
+
+    pub fn undo(&self, note_id: String) -> NoteResult<Option<PageDto>> {
+        let entry = {
+            let mut stacks = self.undo_stack.lock().map_err(|_| NoteError::Db {
+                msg: "undo mutex poisoned".into(),
+            })?;
+            stacks.get_mut(&note_id).and_then(|s| s.pop())
+        };
+        let Some((page_id, previous_text)) = entry else { return Ok(None) };
+        let conn = self.lock()?;
+        let current = Self::page_by_id(&conn, &page_id)?;
+        if let Ok(mut stacks) = self.redo_stack.lock() {
+            stacks.entry(note_id.clone()).or_default()
+                .push((page_id.clone(), current.body_text.clone()));
+        }
+        Self::apply_text(&conn, &note_id, &page_id, &previous_text).map(Some)
+    }
+
+    pub fn redo(&self, note_id: String) -> NoteResult<Option<PageDto>> {
+        let entry = {
+            let mut stacks = self.redo_stack.lock().map_err(|_| NoteError::Db {
+                msg: "redo mutex poisoned".into(),
+            })?;
+            stacks.get_mut(&note_id).and_then(|s| s.pop())
+        };
+        let Some((page_id, next_text)) = entry else { return Ok(None) };
+        let conn = self.lock()?;
+        let current = Self::page_by_id(&conn, &page_id)?;
+        if let Ok(mut stacks) = self.undo_stack.lock() {
+            let stack = stacks.entry(note_id.clone()).or_default();
+            stack.push((page_id.clone(), current.body_text.clone()));
+            if stack.len() > 50 {
+                stack.remove(0);
+            }
+        }
+        Self::apply_text(&conn, &note_id, &page_id, &next_text).map(Some)
+    }
+
+    /// Export one note as a `.mnote` ZIP: manifest.json + note.json + media/*.
+    /// Written as a stream so large media never sits in RAM at once.
+    pub fn export_mnote(&self, note_id: String, dest_path: String) -> NoteResult<()> {
+        let detail = self.get_note(note_id.clone())?;
+        let mut page_index_of: HashMap<String, i64> = HashMap::new();
+        for p in &detail.pages {
+            page_index_of.insert(p.id.clone(), p.page_index);
+        }
+        let package = PackageNote {
+            title: detail.title.clone(),
+            is_starred: detail.is_starred,
+            template: detail.template.clone(),
+            tags: detail.tags.iter().map(|t| t.name.clone()).collect(),
+            pages: detail.pages.iter().map(|p| PackagePage {
+                body_text: p.body_text.clone(),
+                strokes_json: p.strokes_json.clone(),
+            }).collect(),
+            attachments: detail.attachments.iter().map(|a| PackageAttachment {
+                kind: a.kind.clone(),
+                rel_path: a.rel_path.clone(),
+                mime: a.mime.clone(),
+                size_bytes: a.size_bytes,
+                width: a.width,
+                height: a.height,
+                duration_ms: a.duration_ms,
+                page_index: a.page_id.as_ref().and_then(|pid| page_index_of.get(pid).copied()),
+            }).collect(),
+        };
+
+        let file = std::fs::File::create(&dest_path)?;
+        let mut zip = zip::ZipWriter::new(file);
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+
+        let manifest = serde_json::json!({
+            "format": "malnote",
+            "version": 1,
+            "note_id": note_id,
+            "exported_at": now_ms(),
+        });
+        zip.start_file("manifest.json", options)?;
+        zip.write_all(serde_json::to_string(&manifest)?.as_bytes())?;
+
+        zip.start_file("note.json", options)?;
+        zip.write_all(serde_json::to_string(&package)?.as_bytes())?;
+
+        for att in &detail.attachments {
+            let src = self.media_dir.join(&att.rel_path);
+            if !src.is_file() {
+                continue;
+            }
+            let entry_name = format!(
+                "media/{}",
+                Path::new(&att.rel_path)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| fallback_name(att))
+            );
+            zip.start_file(entry_name, options)?;
+            let mut f = std::fs::File::open(&src)?;
+            std::io::copy(&mut f, &mut zip)?;
+        }
+        zip.finish().map_err(|e| NoteError::Package { msg: e.to_string() })?;
+        Ok(())
+    }
+
+    pub fn import_mnote(&self, src_path: String) -> NoteResult<String> {
+        let file = std::fs::File::open(&src_path)?;
+        let mut archive = zip::ZipArchive::new(file)
+            .map_err(|e| NoteError::Package { msg: e.to_string() })?;
+
+        let json = {
+            let mut entry = archive.by_name("note.json").map_err(|e| NoteError::Package {
+                msg: format!("note.json missing: {e}"),
+            })?;
+            let mut s = String::new();
+            entry.read_to_string(&mut s)?;
+            s
+        };
+        let package: PackageNote = serde_json::from_str(&json)?;
+
+        let note_id = new_id();
+        let now = now_ms();
+        let mut page_ids: Vec<String> = Vec::new();
+        // Resolve tags before taking the DB lock (create_tag locks it too).
+        let tag_ids: Vec<String> = package
+            .tags
+            .iter()
+            .filter_map(|t| self.create_tag(t.clone()).ok())
+            .collect();
+        {
+            let conn = self.lock()?;
+            conn.execute(
+                "INSERT INTO notes(id, title, is_starred, template, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+                params![note_id, package.title, package.is_starred as i64, package.template, now],
+            )?;
+            for (i, page) in package.pages.iter().enumerate() {
+                let pid = new_id();
+                conn.execute(
+                    "INSERT INTO pages(id, note_id, page_index, body_text, strokes_json, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![pid, note_id, i as i64, page.body_text, page.strokes_json, now],
+                )?;
+                page_ids.push(pid);
+            }
+            for tag_id in &tag_ids {
+                let _ = conn.execute(
+                    "INSERT OR IGNORE INTO note_tags(note_id, tag_id) VALUES (?1, ?2)",
+                    params![note_id, tag_id],
+                );
+            }
+            Self::refresh_page_count(&conn, &note_id)?;
+        }
+
+        for att in &package.attachments {
+            let file_name = Path::new(&att.rel_path)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| new_id());
+            let entry_name = format!("media/{file_name}");
+            let rel_path = file_name.clone();
+            if let Ok(mut entry) = archive.by_name(&entry_name) {
+                let dest = self.media_dir.join(&rel_path);
+                if let Some(parent) = dest.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                if let Ok(mut out) = std::fs::File::create(&dest) {
+                    let _ = std::io::copy(&mut entry, &mut out);
+                }
+            }
+            let page_id = att.page_index.and_then(|idx| {
+                if idx >= 0 && (idx as usize) < page_ids.len() {
+                    Some(page_ids[idx as usize].clone())
+                } else {
+                    None
+                }
+            });
+            let conn = self.lock()?;
+            let _ = conn.execute(
+                "INSERT INTO attachments(id, note_id, page_id, kind, rel_path, mime, \
+                 size_bytes, width, height, duration_ms) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![new_id(), note_id, page_id, att.kind, rel_path, att.mime,
+                        att.size_bytes, att.width, att.height, att.duration_ms],
+            );
+        }
+        let conn = self.lock()?;
+        Self::rebuild_fts(&conn, &note_id)?;
+        Ok(note_id)
+    }
+
+    /// Plain-text export, streamed page by page.
+    pub fn export_text(&self, note_id: String, dest_path: String) -> NoteResult<()> {
+        let detail = self.get_note(note_id)?;
+        let mut out = std::fs::File::create(&dest_path)?;
+        writeln!(out, "# {}", detail.title)?;
+        for page in &detail.pages {
+            writeln!(out, "\n--- Page {} ---\n", page.page_index + 1)?;
+            write!(out, "{}", page.body_text)?;
+        }
+        Ok(())
+    }
+}
+
+fn fallback_name(att: &AttachmentDto) -> String {
+    att.id.clone()
+}
+
+// ---------------------------------------------------------------------------
+// Tests (run by GitHub Actions via `cargo test` — never locally, see AGENTS.md)
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_core() -> (Arc<NoteCore>, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("malnote-test-{}", new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let core = NoteCore::new(
+            dir.join("test.db").to_string_lossy().into_owned(),
+            dir.join("media").to_string_lossy().into_owned(),
+        )
+        .unwrap();
+        (core, dir)
+    }
+
+    #[test]
+    fn crud_search_undo_and_package_roundtrip() {
+        let (core, dir) = temp_core();
+        let note_id = core.create_note(None, "momo".into()).unwrap();
+
+        let detail = core.get_note(note_id.clone()).unwrap();
+        assert_eq!(detail.pages.len(), 1);
+        let page_id = detail.pages[0].id.clone();
+
+        core.save_page_text(note_id.clone(), page_id.clone(), "160896\nhello world".into())
+            .unwrap();
+
+        let list = core
+            .list_notes(None, Some("hello".into()), None,
+                        SortField::UpdatedAt, SortDirection::Desc, None, None, 10)
+            .unwrap();
+        assert_eq!(list.total, 1);
+        assert_eq!(list.items[0].title, "160896");
+
+        let found = core.search_notes("hello".into(), 10, 0).unwrap();
+        assert_eq!(found.len(), 1);
+
+        // Undo restores the empty page, redo brings the text back.
+        let undone = core.undo(note_id.clone()).unwrap().unwrap();
+        assert_eq!(undone.body_text, "");
+        let redone = core.redo(note_id.clone()).unwrap().unwrap();
+        assert!(redone.body_text.contains("hello world"));
+
+        // Pagination / pages
+        let page2 = core.add_page(note_id.clone()).unwrap();
+        assert_eq!(page2.page_index, 1);
+        core.reorder_pages(note_id.clone(), vec![page2.id.clone(), page_id.clone()])
+            .unwrap();
+        core.delete_page(page2.id.clone()).unwrap();
+
+        // .mnote export -> import roundtrip
+        let pkg_path = dir.join("out.mnote");
+        core.export_mnote(note_id.clone(), pkg_path.to_string_lossy().into_owned())
+            .unwrap();
+        let imported_id = core
+            .import_mnote(pkg_path.to_string_lossy().into_owned())
+            .unwrap();
+        assert_ne!(imported_id, note_id);
+        let imported = core.get_note(imported_id).unwrap();
+        assert_eq!(imported.title, "160896");
+        assert!(imported.pages[0].body_text.contains("hello world"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

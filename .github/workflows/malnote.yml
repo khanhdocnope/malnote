@@ -1,0 +1,105 @@
+name: MalNote CI
+
+# Rule (xem AGENTS.md): KHONG chay cargo/gradle o may local.
+# Moi build/test deu chay tai day, tren GitHub Actions.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rust-test:
+    name: Rust core tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: cargo test (note_core)
+        run: cargo test --manifest-path rust/note_core/Cargo.toml
+
+  android:
+    name: Android build (Rust .so + UniFFI + Gradle)
+    needs: rust-test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Android SDK + NDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools platforms;android-35 build-tools;35.0.0 ndk;27.2.12479018'
+
+      - name: Setup Rust (Android target)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Build libnote_core.so for arm64-v8a
+        run: |
+          NDK="$ANDROID_HOME/ndk/27.2.12479018"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android35-clang"
+          export CC_aarch64_linux_android="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android35-clang"
+          export CXX_aarch64_linux_android="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android35-clang++"
+          export AR_aarch64_linux_android="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar"
+          cargo build --release --target aarch64-linux-android --manifest-path rust/note_core/Cargo.toml
+          SO="$(find . -path '*aarch64-linux-android/release/libnote_core.so' | head -n 1)"
+          echo "built: $SO"
+          mkdir -p android/app/src/main/jniLibs/arm64-v8a
+          cp "$SO" android/app/src/main/jniLibs/arm64-v8a/libnote_core.so
+
+      - name: Generate UniFFI Kotlin bindings
+        run: |
+          cargo install uniffi_bindgen --version "0.28"
+          uniffi-bindgen generate \
+            --library android/app/src/main/jniLibs/arm64-v8a/libnote_core.so \
+            --language kotlin \
+            --out-dir android/app/src/main/java
+
+      - name: Setup Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Generate wrapper & assembleDebug
+        working-directory: android
+        run: |
+          gradle wrapper --gradle-version 8.9 --distribution-type bin
+          ./gradlew :app:assembleDebug --stacktrace
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: malnote-debug-apk
+          path: android/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+
+      - name: Package source .zip artifact (for Download)
+        run: |
+          zip -r malnote-source.zip . \
+            -x ".git/*" \
+               "rust/note_core/target/*" \
+               "target/*" \
+               "android/app/build/*" \
+               "android/build/*" \
+               "android/.gradle/*" \
+               "android/gradle/wrapper/gradle-wrapper.jar" \
+               "android/app/src/main/jniLibs/*" \
+               "android/app/src/main/java/uniffi/*"
+
+      - name: Upload source zip artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: malnote-source-zip
+          path: malnote-source.zip
+          if-no-files-found: error
