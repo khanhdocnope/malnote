@@ -15,7 +15,7 @@ SO="$(find . -path '*aarch64-linux-android/release/libnote_core.so' | head -n 1)
 mkdir -p android/app/src/main/jniLibs/arm64-v8a
 cp "$SO" android/app/src/main/jniLibs/arm64-v8a/libnote_core.so
 
-cargo install uniffi_bindgen --version "0.28" || true
+cargo install uniffi_bindgen --version "^0.28" || true
 uniffi-bindgen generate \
   --library android/app/src/main/jniLibs/arm64-v8a/libnote_core.so \
   --language kotlin \
