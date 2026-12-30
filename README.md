@@ -30,6 +30,9 @@ scripts/                   # (CI tự build .so + sinh binding khi chạy workfl
 - Thumbnail danh sách vẽ từ `preview_text` (240 ký tự đầu) — không tải bitmap.
 - File `.mnote` là ZIP gồm `manifest.json` + `note.json` + `media/*`, ghi/giở
   dạng stream.
+- Xuất file từ menu "Lưu dưới dạng file" (4 định dạng): `.mnote` (đầy đủ),
+  `.pdf` (Android PdfDocument, vẽ từng trang), `.docx` (Word, Rust core sinh
+  ZIP/XML), `.txt` (thuần văn bản). Nút chia sẻ gửi bản `.txt`.
 
 ## Quyền hệ thống
 

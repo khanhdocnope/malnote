@@ -146,6 +146,7 @@ fun EditorScreen(
     var showAttach by remember { mutableStateOf(false) }
     var showTags by remember { mutableStateOf(false) }
     var showTemplate by remember { mutableStateOf(false) }
+    var showExportFormat by remember { mutableStateOf(false) }
     var showSortPages by remember { mutableStateOf(false) }
     var sortIds by remember { mutableStateOf<List<String>>(emptyList()) }
 
@@ -311,6 +312,40 @@ fun EditorScreen(
             }
         }
     }
+
+    fun baseFileName(): String =
+        detail?.title?.replace(Regex("[\\\\/:*?\"<>|]"), "_")?.trim()?.take(40)?.ifBlank { null }
+            ?: "ghi-chu"
+
+    fun launchExport(produce: suspend () -> File, uri: Uri?, label: String) {
+        if (uri == null) return
+        scope.launch {
+            var tmp: File? = null
+            try {
+                tmp = produce()
+                repo.copyFileToUri(tmp, uri)
+                message = "Đã lưu $label"
+            } catch (e: Exception) {
+                error = e.message ?: "Lưu $label thất bại"
+            } finally {
+                tmp?.delete()
+            }
+        }
+    }
+
+    val exportPdfLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/pdf")
+    ) { uri: Uri? -> launchExport({ repo.exportPdfFile(noteId) }, uri, "PDF") }
+
+    val exportDocxLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument(
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        )
+    ) { uri: Uri? -> launchExport({ repo.exportDocxFile(noteId) }, uri, "Word") }
+
+    val exportTxtLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("text/plain")
+    ) { uri: Uri? -> launchExport({ repo.exportTextFile(noteId) }, uri, "TXT") }
 
     fun shareNote() {
         scope.launch {
@@ -644,7 +679,7 @@ fun EditorScreen(
                 onPageSettings = { showOverflow = false; showTemplate = true },
                 onFullscreen = { showOverflow = false; fullscreen = true },
                 onTag = { showOverflow = false; showTags = true },
-                onSaveAsFile = { showOverflow = false; saveAsLauncher.launch("malnote.mnote") },
+                onSaveAsFile = { showOverflow = false; showExportFormat = true },
                 onToggleStar = {
                     val target = !detail!!.isStarred
                     scope.launch {
@@ -764,6 +799,55 @@ fun EditorScreen(
             },
             confirmButton = {
                 TextButton(onClick = { showTemplate = false }) {
+                    Text("Đóng", color = MalColors.TextSecondary)
+                }
+            },
+        )
+    }
+
+    if (showExportFormat) {
+        AlertDialog(
+            onDismissRequest = { showExportFormat = false },
+            containerColor = MalColors.MenuBg,
+            title = { Text("Lưu dưới dạng file", color = MalColors.TextPrimary, fontWeight = FontWeight.Bold) },
+            text = {
+                Column {
+                    Text(
+                        "MalNote (.mnote) — đầy đủ trang, nét vẽ, đính kèm",
+                        color = MalColors.TextPrimary,
+                        modifier = Modifier.fillMaxWidth().clickable {
+                            showExportFormat = false
+                            saveAsLauncher.launch("${baseFileName()}.mnote")
+                        }.padding(vertical = 13.dp),
+                    )
+                    Text(
+                        "PDF (.pdf)",
+                        color = MalColors.TextPrimary,
+                        modifier = Modifier.fillMaxWidth().clickable {
+                            showExportFormat = false
+                            exportPdfLauncher.launch("${baseFileName()}.pdf")
+                        }.padding(vertical = 13.dp),
+                    )
+                    Text(
+                        "Word (.docx)",
+                        color = MalColors.TextPrimary,
+                        modifier = Modifier.fillMaxWidth().clickable {
+                            showExportFormat = false
+                            exportDocxLauncher.launch("${baseFileName()}.docx")
+                        }.padding(vertical = 13.dp),
+                    )
+                    Text(
+                        "Văn bản (.txt)",
+                        color = MalColors.TextPrimary,
+                        modifier = Modifier.fillMaxWidth().clickable {
+                            showExportFormat = false
+                            exportTxtLauncher.launch("${baseFileName()}.txt")
+                        }.padding(vertical = 13.dp),
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showExportFormat = false }) {
                     Text("Đóng", color = MalColors.TextSecondary)
                 }
             },

@@ -926,6 +926,105 @@ impl NoteCore {
         Ok(note_id)
     }
 
+    /// Word export: minimal valid .docx (ZIP of XML parts), written as a
+    /// stream. Each note page becomes a page break in Word; handwriting
+    /// strokes are listed as an attachment note (they have no Word equivalent).
+    pub fn export_docx(&self, note_id: String, dest_path: String) -> NoteResult<()> {
+        let detail = self.get_note(note_id)?;
+        let file = std::fs::File::create(&dest_path)?;
+        let mut zip = zip::ZipWriter::new(file);
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+
+        zip.start_file("[Content_Types].xml", options)?;
+        zip.write_all(concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>",
+            "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">",
+            "<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>",
+            "<Default Extension=\"xml\" ContentType=\"application/xml\"/>",
+            "<Override PartName=\"/word/document.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml\"/>",
+            "<Override PartName=\"/word/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml\"/>",
+            "</Types>"
+        ).as_bytes())?;
+
+        zip.start_file("_rels/.rels", options)?;
+        zip.write_all(concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>",
+            "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">",
+            "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"word/document.xml\"/>",
+            "</Relationships>"
+        ).as_bytes())?;
+
+        zip.start_file("word/_rels/document.xml.rels", options)?;
+        zip.write_all(concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>",
+            "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">",
+            "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/>",
+            "</Relationships>"
+        ).as_bytes())?;
+
+        zip.start_file("word/styles.xml", options)?;
+        zip.write_all(concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>",
+            "<w:styles xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">",
+            "<w:style w:type=\"paragraph\" w:default=\"1\" w:styleId=\"Normal\">",
+            "<w:name w:val=\"Normal\"/></w:style>",
+            "<w:style w:type=\"paragraph\" w:styleId=\"Title\">",
+            "<w:name w:val=\"Title\"/><w:basedOn w:val=\"Normal\"/>",
+            "<w:rPr><w:b/><w:sz w:val=\"36\"/></w:rPr></w:style>",
+            "</w:styles>"
+        ).as_bytes())?;
+
+        let mut doc = String::new();
+        doc.push_str(concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>",
+            "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">",
+            "<w:body>"
+        ));
+        if !detail.title.is_empty() {
+            doc.push_str(&format!(
+                "<w:p><w:pPr><w:pStyle w:val=\"Title\"/></w:pPr><w:r><w:t xml:space=\"preserve\">{}</w:t></w:r></w:p>",
+                xml_escape(&detail.title)
+            ));
+        }
+        for (pi, page) in detail.pages.iter().enumerate() {
+            if pi > 0 {
+                doc.push_str("<w:p><w:r><w:br w:type=\"page\"/></w:r></w:p>");
+            }
+            for line in page.body_text.lines() {
+                if line.is_empty() {
+                    doc.push_str("<w:p/>");
+                } else {
+                    doc.push_str(&format!(
+                        "<w:p><w:r><w:t xml:space=\"preserve\">{}</w:t></w:r></w:p>",
+                        xml_escape(line)
+                    ));
+                }
+            }
+            if page.strokes_json.as_deref().map(|s| s.len() > 2).unwrap_or(false) {
+                doc.push_str("<w:p><w:r><w:t xml:space=\"preserve\">[Hinh ve taykem theo trong MalNote]</w:t></w:r></w:p>");
+            }
+        }
+        if !detail.attachments.is_empty() {
+            doc.push_str("<w:p><w:r><w:br w:type=\"page\"/></w:r></w:p>");
+            doc.push_str("<w:p><w:pPr><w:pStyle w:val=\"Title\"/></w:pPr><w:r><w:t>Dinh kem</w:t></w:r></w:p>");
+            for att in &detail.attachments {
+                doc.push_str(&format!(
+                    "<w:p><w:r><w:t xml:space=\"preserve\">- {} ({}, {} bytes)</w:t></w:r></w:p>",
+                    xml_escape(&att.rel_path),
+                    xml_escape(&att.kind),
+                    att.size_bytes
+                ));
+            }
+        }
+        doc.push_str("<w:sectPr/></w:body></w:document>");
+
+        zip.start_file("word/document.xml", options)?;
+        zip.write_all(doc.as_bytes())?;
+        zip.finish().map_err(|e| NoteError::Package { msg: e.to_string() })?;
+        Ok(())
+    }
+
     /// Plain-text export, streamed page by page.
     pub fn export_text(&self, note_id: String, dest_path: String) -> NoteResult<()> {
         let detail = self.get_note(note_id)?;
@@ -937,6 +1036,21 @@ impl NoteCore {
         }
         Ok(())
     }
+}
+
+fn xml_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 fn fallback_name(att: &AttachmentDto) -> String {
@@ -1008,6 +1122,19 @@ mod tests {
         let imported = core.get_note(imported_id).unwrap();
         assert_eq!(imported.title, "160896");
         assert!(imported.pages[0].body_text.contains("hello world"));
+
+        // Word (.docx) export: ZIP with word/document.xml containing the text.
+        let docx_path = dir.join("out.docx");
+        core.export_docx(note_id.clone(), docx_path.to_string_lossy().into_owned())
+            .unwrap();
+        {
+            let f = std::fs::File::open(&docx_path).unwrap();
+            let mut archive = zip::ZipArchive::new(f).unwrap();
+            let mut doc = String::new();
+            archive.by_name("word/document.xml").unwrap().read_to_string(&mut doc).unwrap();
+            assert!(doc.contains("hello world"), "docx body missing text: {doc}");
+            assert!(archive.by_name("[Content_Types].xml").is_ok());
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }
