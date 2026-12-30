@@ -44,6 +44,12 @@ impl From<serde_json::Error> for NoteError {
     }
 }
 
+impl From<zip::result::ZipError> for NoteError {
+    fn from(e: zip::result::ZipError) -> Self {
+        NoteError::Package { msg: e.to_string() }
+    }
+}
+
 pub type NoteResult<T> = Result<T, NoteError>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
