@@ -52,7 +52,7 @@ jobs:
           export CC_aarch64_linux_android="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android35-clang"
           export CXX_aarch64_linux_android="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android35-clang++"
           export AR_aarch64_linux_android="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar"
-          cargo build --release --target aarch64-linux-android --manifest-path rust/note_core/Cargo.toml
+          cargo build --release --lib --target aarch64-linux-android --manifest-path rust/note_core/Cargo.toml
           SO="$(find . -path '*aarch64-linux-android/release/libnote_core.so' | head -n 1)"
           echo "built: $SO"
           mkdir -p android/app/src/main/jniLibs/arm64-v8a
@@ -60,13 +60,15 @@ jobs:
 
       - name: Generate UniFFI Kotlin bindings
         run: |
-          cargo install uniffi --version "^0.28" --features cli
           # Bindings must be generated from a HOST-arch build of the library:
           # uniffi-bindgen dlopens it, and the arm64 .so cannot load on x86_64 CI.
+          # The bindgen binary itself is built in-project (uniffi-bindgen.rs).
           cargo build --release --manifest-path rust/note_core/Cargo.toml
           HOST_SO="$(find rust -name 'libnote_core.so' -not -path '*aarch64*' | head -n 1)"
+          BINDGEN="$(find rust -name 'uniffi-bindgen' -type f -not -path '*aarch64*' | head -n 1)"
           echo "host library: $HOST_SO"
-          uniffi-bindgen generate \
+          echo "bindgen: $BINDGEN"
+          "$BINDGEN" generate \
             --library "$HOST_SO" \
             --language kotlin \
             --out-dir android/app/src/main/java

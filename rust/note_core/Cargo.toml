@@ -9,8 +9,14 @@ license = "MIT"
 name = "note_core"
 crate-type = ["cdylib", "staticlib", "rlib"]
 
+# UniFFI 0.28 no longer ships a standalone bindgen binary; build it in-project
+# (see uniffi-bindgen.rs). CI runs it against a host-arch build of the library.
+[[bin]]
+name = "uniffi-bindgen"
+path = "uniffi-bindgen.rs"
+
 [dependencies]
-uniffi = "0.28"
+uniffi = { version = "0.28", features = ["cli"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
