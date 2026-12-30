@@ -23,8 +23,9 @@ serde_json = "1"
 uuid = { version = "1", features = ["v4"] }
 zip = { version = "2", default-features = false, features = ["deflate"] }
 
+# NOTE: no `strip` here — stripping removes the symbol table that
+# uniffi-bindgen reads metadata from in library mode (it would generate nothing).
 [profile.release]
 opt-level = "s"
 lto = true
 codegen-units = 1
-strip = true
