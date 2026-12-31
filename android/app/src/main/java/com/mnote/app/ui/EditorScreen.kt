@@ -707,7 +707,20 @@ fun EditorScreen(
         }
     }
 
-    BackHandler { finishAndBack() }
+    BackHandler {
+        when {
+            showOverflow -> showOverflow = false
+            showAttach -> showAttach = false
+            showFormat -> showFormat = false
+            showRename -> showRename = false
+            showTemplate -> showTemplate = false
+            showExportFormat -> showExportFormat = false
+            showSortPages -> showSortPages = false
+            showTags -> showTags = false
+            fullscreen -> fullscreen = false
+            else -> finishAndBack()
+        }
+    }
 
     // Initial load
     LaunchedEffect(noteId) {
@@ -1472,6 +1485,32 @@ fun EditorScreen(
                                     val tmp = copy[index + 1]; copy[index + 1] = copy[index]; copy[index] = tmp
                                     sortIds = copy
                                 }) { Text("↓", color = MalColors.TextPrimary, fontSize = 18.sp) }
+                            }
+                            TextButton(
+                                onClick = {
+                                    val targetId = pageId
+                                    scope.launch {
+                                        try {
+                                            pendingSplitJob?.join()
+                                            val deletingCurrent = targetId == loadedPageId
+                                            if (!deletingCurrent) flushCurrentPage()
+                                            repo.deletePage(targetId)
+                                            val refreshed = repo.getNote(noteId)
+                                            detail = refreshed
+                                            sortIds = refreshed.pages.map { it.id }
+                                            if (deletingCurrent) {
+                                                val nextIdx = pageIndex.coerceAtMost(refreshed.pages.lastIndex)
+                                                applyPage(refreshed.pages, nextIdx)
+                                            }
+                                            message = "Đã xóa trang"
+                                        } catch (e: Exception) {
+                                            error = e.message ?: "Xóa trang thất bại"
+                                        }
+                                    }
+                                },
+                                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
+                            ) {
+                                Text("Xóa", color = Color(0xFFFF8A80), fontSize = 12.sp)
                             }
                         }
                     }

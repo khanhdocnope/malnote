@@ -41,6 +41,10 @@ Mỗi push lên `main` chạy workflow `MalNote CI`:
 - [ ] `+ Trang` vẫn tạo trang mới thủ công; xem trước trang kế bên trái hàng
       chỉ báo chạm được để chuyển trang.
 - [ ] Chỉ báo `1/2` không đè lên chữ.
+- [ ] Menu `...` → Sắp xếp trang: đổi thứ tự và xóa trang (trang cuối cùng
+      không xóa được, báo lỗi rõ ràng).
+- [ ] Ghi chú cũ có trang dài hơn 18 dòng: mở lại tự tách sang trang sau,
+      không mất chữ.
 
 ### Đổi tên
 - [ ] Chạm tiêu đề trên thanh trên → hộp thoại Đổi tên → nhập tên → Lưu; tiêu

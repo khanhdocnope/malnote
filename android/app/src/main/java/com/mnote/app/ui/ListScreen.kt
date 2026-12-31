@@ -223,6 +223,9 @@ fun ListScreen(
                     folderName,
                     style = MaterialTheme.typography.displayLarge.copy(fontSize = 38.sp),
                     color = MalColors.TextPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(horizontal = 16.dp),
                 )
                 Text(
                     "$total ghi chú",

@@ -118,3 +118,7 @@ còn chồng chữ.
 | Tiêu đề rỗng hiển thị khó hiểu | Vẫn `(Chưa có tiêu đề)` nhưng chạm để đặt tên ngay |
 | Toolbar 8 nút có thể tràn màn hình hẹp | Toolbar cuộn ngang, nút gọn |
 | Lưu file xuất PDF/DOCX/TXT lỗi rỗng | `launchExport` kiểm tra lỗi, xóa file tạm trong `finally` |
+| Ghi chú cũ có trang dài hơn 18 dòng bị cắt khi mở lại | `normalizeOverflowPages()` tự tách phần tràn sang trang sau lần đầu mở ghi chú |
+| Bấm Back khi menu `...`/đính kèm đang mở làm thoát luôn khỏi ghi chú | `BackHandler` đóng lớp phủ/menu/toàn màn hình trước, chỉ thoát khi không còn gì mở |
+| API `delete_page` của core chưa được UI dùng | Thêm nút **Xóa** từng trang trong hộp thoại *Sắp xếp trang* (không xóa được trang cuối) |
+| Chữ vừa gõ bằng nút Checklist/Hộp văn bản không tự sang trang | Mọi thay đổi văn bản (bàn phím hay thanh công cụ) đều đi qua `applyTextChange` |
