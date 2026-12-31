@@ -40,6 +40,10 @@ Mỗi push lên `main` chạy workflow `MalNote CI`:
 - [ ] Dán một đoạn văn rất dài → tự chia thành nhiều trang, không mất chữ.
 - [ ] `+ Trang` vẫn tạo trang mới thủ công; xem trước trang kế bên trái hàng
       chỉ báo chạm được để chuyển trang.
+- [ ] Thấy rõ 2 tờ giấy cách nhau: nền `#1C1C1E` bo góc, khoảng đen và nhãn
+      `Trang 1` / `Trang 2`.
+- [ ] Ở trang 2 **vuốt xuống** thấy lại trang 1, **vuốt lên** về trang 2; chạm
+      trang 1 để soạn tiếp (bàn phím mở, con trỏ vào trang 1).
 - [ ] Chỉ báo `1/2` không đè lên chữ.
 - [ ] Menu `...` → Sắp xếp trang: đổi thứ tự và xóa trang (trang cuối cùng
       không xóa được, báo lỗi rõ ràng).

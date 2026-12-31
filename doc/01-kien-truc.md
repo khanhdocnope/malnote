@@ -36,8 +36,14 @@
 ## Đa trang (paging)
 
 Trang là một "tờ giấy" logic cao cố định `PAGE_LINES = 18` dòng (dòng cao
-`1.5 × cỡ chữ`). Vùng soạn thảo nằm trong `verticalScroll`; khi bàn phím mở,
-viewport co lại và trang được cuộn bên trong, thanh công cụ luôn nằm trên bàn phím.
+`1.5 × cỡ chữ`), nền `#1C1C1E` bo góc 14dp trên nền đen. **Tất cả các trang
+được xếp dọc trong một `LazyColumn`** (`itemsIndexed` theo `page.id`), giữa hai
+trang là khoảng đen + nhãn `Trang N` nên luôn thấy rõ ranh giới. Vuốt dọc để
+xem trang trên/dưới; chạm vào trang khác để biến nó thành trang đang soạn
+(`switchPage`, `FocusRequester` đưa con trỏ vào). Trang đang soạn render
+`BasicTextField`, các trang khác render `Text` cùng `TextStyle` cho đến khi
+được chạm. Khi bàn phím mở, viewport co lại, thanh công cụ luôn nằm trên bàn
+phím.
 
 Paging dùng `TextMeasurer` (cùng `TextStyle`, cùng bề rộng nội dung với
 `BasicTextField`) để đếm số dòng thực tế:
@@ -62,8 +68,11 @@ Nhờ vậy: gõ Enter quá 18 dòng sẽ tự sinh trang 2 (chỉ báo `2/2`), 
   — `safeDrawing` gồm status bar + navigation bar + bàn phím (IME). Khi bàn phím
   mở, Column co lại: thanh công cụ dưới luôn nằm ngay trên bàn phím.
 - Editor tự cuộn: `onTextLayout` cho `TextLayoutResult`, `LaunchedEffect` theo
-  dõi cursor + chiều cao viewport, tính `getLineTop/getLineBottom` của dòng chứa
-  cursor và `animateScrollTo` khi cursor vượt ngưỡng (lề 20dp).
+  dõi cursor + chiều cao viewport, lấy offset của trang đang soạn trong
+  `LazyListState.layoutInfo`, tính `getLineTop/getLineBottom` của dòng chứa
+  cursor và `animateScrollBy` khi cursor vượt ngưỡng (lề 20dp). Khi trang đang
+  soạn đổi (tự sang trang, chạm trang khác, `+ Trang`, hoàn tác) mà đang ngoài
+  màn hình thì `animateScrollToItem(pageIndex)` đưa trang đó vào view.
 
 ## Phông chữ
 

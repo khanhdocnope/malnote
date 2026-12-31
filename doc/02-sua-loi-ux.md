@@ -44,13 +44,19 @@ ra ngoài màn hình).
 nội dung dài hơn vùng nhìn thấy (nhất là lúc bàn phím mở), con trỏ trôi xuống
 dưới và bị che; ứng dụng không cuộn.
 
-**Sửa:** Trang logic cao cố định `18 dòng`; vùng xem trang là
-`Modifier.verticalScroll(scrollState)`. `onTextLayout` lưu `TextLayoutResult`;
-`LaunchedEffect(field.selection, layoutResult, viewportHeightPx, pageIndex)`:
+**Sửa:** Trang logic cao cố định `18 dòng`; tất cả các trang là các "tờ giấy"
+xếp dọc trong `LazyColumn` (vuốt để xem trang trên/dưới, chạm trang để soạn).
+`onTextLayout` lưu `TextLayoutResult`;
+`LaunchedEffect(field.selection, layoutResult, viewportHeightPx, pageIndex, focusPending, loadedPageId)`:
+- nếu trang đang soạn đổi và đang ngoài màn hình → `animateScrollToItem(pageIndex)`;
 - lấy dòng của con trỏ: `layout.getLineForOffset(cursor)`;
-- `top = getLineTop(line) + padding`, `bottom = getLineBottom(line) + padding`;
-- nếu `bottom + lề 20dp > đáy viewport` → `animateScrollTo(bottom + lề - viewport)`;
-- nếu `top - lề < đỉnh viewport` → `animateScrollTo(top - lề)`.
+- `top = info.offset + padding + getLineTop(line)`;
+  `bottom = info.offset + padding + getLineBottom(line)` (offset của trang trong
+  `LazyListState.layoutInfo.visibleItemsInfo`);
+- nếu `bottom + lề 20dp > đáy viewport` → `animateScrollBy(bottom + lề - đáy)`;
+- nếu `top - lề < đỉnh viewport` → `animateScrollBy(top - lề - đỉnh)`;
+- nếu `focusPending` và trang đang soạn có ID thật → `focusRequester.requestFocus()`
+  để bàn phím không đóng khi tự sang trang / chạm trang khác.
 
 Vì `safeDrawing` trừ bàn phím, viewport thay đổi khi bàn phím mở → hiệu ứng chạy
 lại và cuộn con trỏ lên trên bàn phím.
@@ -104,7 +110,13 @@ tiếp lên vùng soạn thảo; phần xem trước trang kế chiếm 56dp.
 
 **Sửa:** Tách một hàng riêng cao 36dp ngay dưới vùng trang: bên trái là xem
 trước trang kế (chạm để chuyển trang), bên phải là `1/2` và nút `+ Trang`. Không
-còn chồng chữ.
+còn chồng chữ. Mỗi trang là một tờ nền `#1C1C1E` bo góc, cách nhau khoảng đen +
+nhãn `Trang N`, nên chỗ ngăn cách trang 1 / trang 2 luôn nhìn thấy được.
+
+**Bổ sung (lỗi không vuốt được giữa các trang):** Bản trước chỉ render đúng một
+trang đang soạn nên sang trang 2 là mất trang 1 khỏi màn hình, không có gì để
+vuốt. Nay mọi trang nằm trong một `LazyColumn` cuộn dọc; vuốt lên/xuống giữa
+các trang, chạm trang nào để soạn trang đó.
 
 ## 8. Các lỗi "slop" khác đã sửa kèm
 
@@ -119,6 +131,7 @@ còn chồng chữ.
 | Toolbar 8 nút có thể tràn màn hình hẹp | Toolbar cuộn ngang, nút gọn |
 | Lưu file xuất PDF/DOCX/TXT lỗi rỗng | `launchExport` kiểm tra lỗi, xóa file tạm trong `finally` |
 | Ghi chú cũ có trang dài hơn 18 dòng bị cắt khi mở lại | `normalizeOverflowPages()` tự tách phần tràn sang trang sau lần đầu mở ghi chú |
+| Sang trang 2 không vuốt lại được trang 1, không thấy ranh giới trang | Tất cả trang xếp dọc trong `LazyColumn` (vuốt qua lại được), tờ giấy nền `#1C1C1E` bo góc + nhãn `Trang N` giữa các trang; chạm trang để soạn |
 | Bấm Back khi menu `...`/đính kèm đang mở làm thoát luôn khỏi ghi chú | `BackHandler` đóng lớp phủ/menu/toàn màn hình trước, chỉ thoát khi không còn gì mở |
 | API `delete_page` của core chưa được UI dùng | Thêm nút **Xóa** từng trang trong hộp thoại *Sắp xếp trang* (không xóa được trang cuối) |
 | Chữ vừa gõ bằng nút Checklist/Hộp văn bản không tự sang trang | Mọi thay đổi văn bản (bàn phím hay thanh công cụ) đều đi qua `applyTextChange` |

@@ -16,12 +16,12 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -34,12 +34,14 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.IconButton
@@ -60,6 +62,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
@@ -209,7 +213,8 @@ fun EditorScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val textMeasurer = rememberTextMeasurer()
-    val scrollState = rememberScrollState()
+    val lazyState = rememberLazyListState()
+    val focusRequester = remember { FocusRequester() }
     val density = LocalDensity.current
 
     var detail by remember(noteId) { mutableStateOf<NoteDetail?>(null) }
@@ -247,6 +252,8 @@ fun EditorScreen(
     var contentWidthPx by remember { mutableStateOf(0f) }
     var pendingSplitJob by remember { mutableStateOf<Job?>(null) }
     var normalized by remember(noteId) { mutableStateOf(false) }
+    var focusPending by remember { mutableStateOf(false) }
+    var scrolledPage by remember(noteId) { mutableIntStateOf(-1) }
 
     var allTags by remember { mutableStateOf<List<TagDto>>(emptyList()) }
     var pendingCameraFile by remember { mutableStateOf<File?>(null) }
@@ -304,7 +311,7 @@ fun EditorScreen(
         }
     }
 
-    fun switchPage(index: Int) {
+    fun switchPage(index: Int, focus: Boolean = false) {
         val d = detail ?: return
         if (index !in d.pages.indices || index == pageIndex || switching) return
         switching = true
@@ -315,6 +322,7 @@ fun EditorScreen(
                 val refreshed = repo.getNote(noteId)
                 detail = refreshed
                 applyPage(refreshed.pages, index)
+                if (focus && !readingMode && !drawMode) focusPending = true
             } catch (e: Exception) {
                 error = e.message ?: "Không mở được trang"
             }
@@ -332,6 +340,7 @@ fun EditorScreen(
                 detail = refreshed
                 val idx = refreshed.pages.indexOfFirst { it.id == created.id }
                 applyPage(refreshed.pages, if (idx >= 0) idx else refreshed.pages.lastIndex)
+                if (!readingMode && !drawMode) focusPending = true
             } catch (e: Exception) {
                 error = e.message ?: "Thêm trang thất bại"
             }
@@ -440,6 +449,7 @@ fun EditorScreen(
         )
         val targetText = pageTexts.getOrElse(cursorPage) { "" }
         pageIndex = cursorPage
+        if (cursorPage != activeIndex) focusPending = true
         loadedPageId = if (cursorPage < existingCount) note.pages[cursorPage].id else null
         savedText = targetText
         field = TextFieldValue(
@@ -771,29 +781,52 @@ fun EditorScreen(
         normalizeOverflowPages()
     }
 
-    // Keep the cursor (the line being typed) visible above the keyboard:
-    // when the cursor line would fall below or above the visible viewport,
-    // scroll just enough to bring it back, with a 20dp comfort margin.
-    LaunchedEffect(field.selection, layoutResult, viewportHeightPx, pageIndex) {
-        val lay = layoutResult ?: return@LaunchedEffect
+    // Keep the active page and the cursor line visible above the keyboard:
+    // when the active page changes and is off screen, scroll the page list to
+    // it; scroll just enough to bring the cursor's line inside the viewport
+    // with a 20dp comfort margin; and move focus to the active page's field
+    // after tapping a page, adding a page, or overflow onto the next page so
+    // the keyboard stays open.
+    LaunchedEffect(
+        field.selection,
+        layoutResult,
+        viewportHeightPx,
+        pageIndex,
+        focusPending,
+        loadedPageId,
+    ) {
         if (viewportHeightPx <= 0) return@LaunchedEffect
+        var info = lazyState.layoutInfo.visibleItemsInfo.firstOrNull { it.index == pageIndex }
+        if (scrolledPage != pageIndex) {
+            scrolledPage = pageIndex
+            if (info == null) {
+                lazyState.animateScrollToItem(pageIndex)
+                info = lazyState.layoutInfo.visibleItemsInfo.firstOrNull { it.index == pageIndex }
+            }
+        }
+        if (focusPending && loadedPageId != null) {
+            val activeId = detail?.pages?.getOrNull(pageIndex)?.id
+            if (loadedPageId == activeId) {
+                focusPending = false
+                runCatching { focusRequester.requestFocus() }
+            }
+        }
+        val lay = layoutResult ?: return@LaunchedEffect
+        if (info == null) return@LaunchedEffect
         val cursor = field.selection.end.coerceIn(0, field.text.length)
         val line = lay.getLineForOffset(cursor)
         val padTop = with(density) { 14.dp.toPx() }
         val margin = with(density) { 20.dp.toPx() }
-        val top = lay.getLineTop(line) + padTop
-        val bottom = lay.getLineBottom(line) + padTop
-        val visibleTop = scrollState.value.toFloat()
-        val visibleBottom = visibleTop + viewportHeightPx
-        val target = when {
-            bottom + margin > visibleBottom -> bottom + margin - viewportHeightPx
-            top - margin < visibleTop -> top - margin
-            else -> null
+        val topInView = info.offset + padTop + lay.getLineTop(line)
+        val bottomInView = info.offset + padTop + lay.getLineBottom(line)
+        val viewportTop = lazyState.layoutInfo.viewportStartOffset.toFloat()
+        val viewportBottom = lazyState.layoutInfo.viewportEndOffset.toFloat()
+        val delta = when {
+            bottomInView + margin > viewportBottom -> bottomInView + margin - viewportBottom
+            topInView - margin < viewportTop -> topInView - margin - viewportTop
+            else -> 0f
         }
-        if (target != null) {
-            val destination = target.toInt().coerceAtLeast(0)
-            if (destination != scrollState.value) scrollState.animateScrollTo(destination)
-        }
+        if (delta != 0f) lazyState.animateScrollBy(delta)
     }
 
     Box(
@@ -861,131 +894,167 @@ fun EditorScreen(
                         Box(Modifier.fillMaxWidth().height(1.dp).background(MalColors.Border))
                     }
 
-                    // Page viewport: the page itself has a fixed logical height
-                    // (PAGE_LINES lines); this viewport scrolls when the keyboard
-                    // shrinks it, and the cursor is kept in view automatically.
-                    BoxWithConstraints(
+                    // Page viewport: every page is a sheet stacked vertically in
+                    // one scrolling list with a black gap and a page label between
+                    // sheets. Swiping moves between pages; tapping a sheet makes it
+                    // the active editing page (its text field receives focus).
+                    Box(
                         Modifier
                             .fillMaxWidth()
                             .weight(1f)
                             .onSizeChanged { size ->
                                 viewportHeightPx = size.height
                                 // Page content width = viewport width minus the
-                                // 20dp horizontal padding on both sides.
+                                // 8dp sheet margin + 12dp inner padding per side.
                                 contentWidthPx = (
                                     size.width - with(density) { 40.dp.toPx() }
                                 ).coerceAtLeast(1f)
                             }
                     ) {
-                        val horizontalPad = 20.dp
+                        val horizontalPad = 12.dp
                         val verticalPad = 14.dp
                         val lineHeightPx = with(density) { lineHeightSp.sp.toPx() }
                         val verticalPadPx = with(density) { verticalPad.toPx() }
                         val pageHeight = with(density) { (lineHeightSp * PAGE_LINES).sp.toDp() } +
                             verticalPad * 2f
 
-                        Box(Modifier.fillMaxSize().verticalScroll(scrollState)) {
-                            Column(Modifier.fillMaxWidth()) {
-                                Box(
-                                    Modifier
-                                        .fillMaxWidth()
-                                        .height(pageHeight)
-                                        .drawBehind {
-                                            val rule = MalColors.Border.copy(alpha = 0.45f)
-                                            when (d.template) {
-                                                "lined" -> {
-                                                    var y = verticalPadPx + lineHeightPx
-                                                    while (y < size.height) {
-                                                        drawLine(rule, Offset(0f, y), Offset(size.width, y), 1f)
-                                                        y += lineHeightPx
+                        LazyColumn(
+                            state = lazyState,
+                            modifier = Modifier.fillMaxSize(),
+                            contentPadding = PaddingValues(top = 8.dp, bottom = 8.dp),
+                        ) {
+                            itemsIndexed(d.pages, key = { _, p -> p.id }) { i, page ->
+                                val isActive = i == pageIndex
+                                Column(Modifier.fillMaxWidth()) {
+                                    Box(
+                                        Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 8.dp)
+                                            .height(pageHeight)
+                                            .clip(RoundedCornerShape(14.dp))
+                                            .background(MalColors.Surface)
+                                            .drawBehind {
+                                                val rule = MalColors.Border.copy(alpha = 0.45f)
+                                                when (d.template) {
+                                                    "lined" -> {
+                                                        var y = verticalPadPx + lineHeightPx
+                                                        while (y < size.height) {
+                                                            drawLine(rule, Offset(0f, y), Offset(size.width, y), 1f)
+                                                            y += lineHeightPx
+                                                        }
                                                     }
-                                                }
-                                                "grid" -> {
-                                                    var y = verticalPadPx + lineHeightPx
-                                                    while (y < size.height) {
-                                                        drawLine(rule, Offset(0f, y), Offset(size.width, y), 1f)
-                                                        y += lineHeightPx
-                                                    }
-                                                    var x = lineHeightPx
-                                                    while (x < size.width) {
-                                                        drawLine(rule, Offset(x, 0f), Offset(x, size.height), 1f)
-                                                        x += lineHeightPx
-                                                    }
-                                                }
-                                                "dotted" -> {
-                                                    var y = verticalPadPx + lineHeightPx
-                                                    while (y < size.height) {
+                                                    "grid" -> {
+                                                        var y = verticalPadPx + lineHeightPx
+                                                        while (y < size.height) {
+                                                            drawLine(rule, Offset(0f, y), Offset(size.width, y), 1f)
+                                                            y += lineHeightPx
+                                                        }
                                                         var x = lineHeightPx
                                                         while (x < size.width) {
-                                                            drawCircle(rule, radius = 1.5f, center = Offset(x, y))
+                                                            drawLine(rule, Offset(x, 0f), Offset(x, size.height), 1f)
                                                             x += lineHeightPx
                                                         }
-                                                        y += lineHeightPx
+                                                    }
+                                                    "dotted" -> {
+                                                        var y = verticalPadPx + lineHeightPx
+                                                        while (y < size.height) {
+                                                            var x = lineHeightPx
+                                                            while (x < size.width) {
+                                                                drawCircle(rule, radius = 1.5f, center = Offset(x, y))
+                                                                x += lineHeightPx
+                                                            }
+                                                            y += lineHeightPx
+                                                        }
                                                     }
                                                 }
                                             }
-                                        }
-                                ) {
-                                    androidx.compose.foundation.text.BasicTextField(
-                                        value = field,
-                                        onValueChange = { newValue -> applyTextChange(newValue) },
-                                        readOnly = readingMode || drawMode,
-                                        textStyle = editorStyle,
-                                        cursorBrush = SolidColor(MalColors.TextPrimary),
-                                        onTextLayout = { layoutResult = it },
-                                        modifier = Modifier
-                                            .fillMaxSize()
-                                            .padding(horizontal = horizontalPad, vertical = verticalPad),
-                                    )
+                                            .border(
+                                                1.dp,
+                                                if (isActive) MalColors.Border else MalColors.Border.copy(alpha = 0.5f),
+                                                RoundedCornerShape(14.dp),
+                                            )
+                                    ) {
+                                        if (isActive) {
+                                            androidx.compose.foundation.text.BasicTextField(
+                                                value = field,
+                                                onValueChange = { newValue -> applyTextChange(newValue) },
+                                                readOnly = readingMode || drawMode,
+                                                textStyle = editorStyle,
+                                                cursorBrush = SolidColor(MalColors.TextPrimary),
+                                                onTextLayout = { layoutResult = it },
+                                                modifier = Modifier
+                                                    .fillMaxSize()
+                                                    .focusRequester(focusRequester)
+                                                    .padding(horizontal = horizontalPad, vertical = verticalPad),
+                                            )
 
-                                    if (drawMode) {
-                                        Canvas(
-                                            Modifier
-                                                .matchParentSize()
-                                                .pointerInput(currentPage?.id) {
-                                                    detectDragGestures(
-                                                        onDragStart = { offset -> currentStroke = listOf(offset) },
-                                                        onDrag = { change, _ -> currentStroke = currentStroke + change.position },
-                                                        onDragEnd = {
-                                                            if (currentStroke.isNotEmpty()) {
-                                                                strokes = strokes + listOf(currentStroke)
-                                                                currentStroke = emptyList()
-                                                                val pid = currentPage?.id
-                                                                if (pid != null) {
-                                                                    scope.launch {
-                                                                        try {
-                                                                            repo.savePageStrokes(noteId, pid, strokesToJson(strokes))
-                                                                        } catch (e: Exception) {
-                                                                            error = e.message ?: "Lưu nét vẽ thất bại"
+                                            if (drawMode) {
+                                                Canvas(
+                                                    Modifier
+                                                        .matchParentSize()
+                                                        .pointerInput(page.id) {
+                                                            detectDragGestures(
+                                                                onDragStart = { offset -> currentStroke = listOf(offset) },
+                                                                onDrag = { change, _ -> currentStroke = currentStroke + change.position },
+                                                                onDragEnd = {
+                                                                    if (currentStroke.isNotEmpty()) {
+                                                                        strokes = strokes + listOf(currentStroke)
+                                                                        currentStroke = emptyList()
+                                                                        val pid = loadedPageId
+                                                                        if (pid != null) {
+                                                                            scope.launch {
+                                                                                try {
+                                                                                    repo.savePageStrokes(noteId, pid, strokesToJson(strokes))
+                                                                                } catch (e: Exception) {
+                                                                                    error = e.message ?: "Lưu nét vẽ thất bại"
+                                                                                }
+                                                                            }
                                                                         }
                                                                     }
-                                                                }
-                                                            }
+                                                                },
+                                                            )
                                                         },
-                                                    )
-                                                },
-                                        ) {
-                                            val all: List<List<Offset>> =
-                                                if (currentStroke.isEmpty()) strokes else strokes + listOf(currentStroke)
-                                            all.forEach { stroke ->
-                                                if (stroke.size > 1) {
-                                                    val path = Path().apply {
-                                                        moveTo(stroke.first().x, stroke.first().y)
-                                                        stroke.drop(1).forEach { lineTo(it.x, it.y) }
+                                                ) {
+                                                    val all: List<List<Offset>> =
+                                                        if (currentStroke.isEmpty()) strokes else strokes + listOf(currentStroke)
+                                                    all.forEach { stroke ->
+                                                        if (stroke.size > 1) {
+                                                            val path = Path().apply {
+                                                                moveTo(stroke.first().x, stroke.first().y)
+                                                                stroke.drop(1).forEach { lineTo(it.x, it.y) }
+                                                            }
+                                                            drawPath(path, MalColors.TextPrimary, style = Stroke(width = 3f))
+                                                        }
                                                     }
-                                                    drawPath(path, MalColors.TextPrimary, style = Stroke(width = 3f))
                                                 }
                                             }
+                                        } else {
+                                            Text(
+                                                page.bodyText,
+                                                style = editorStyle,
+                                                modifier = Modifier
+                                                    .fillMaxSize()
+                                                    .clickable { switchPage(i, focus = true) }
+                                                    .padding(horizontal = horizontalPad, vertical = verticalPad),
+                                            )
                                         }
                                     }
-                                }
 
-                                PageAttachments(
-                                    repo = repo,
-                                    attachments = d.attachments.filter { it.pageId == currentPage?.id },
-                                    onError = { error = it },
-                                )
-                                Spacer(Modifier.height(16.dp))
+                                    PageAttachments(
+                                        repo = repo,
+                                        attachments = d.attachments.filter { it.pageId == page.id },
+                                        onError = { error = it },
+                                    )
+
+                                    // Page label sits in the black gap between sheets
+                                    // so page boundaries are always visible.
+                                    Text(
+                                        "Trang ${i + 1}",
+                                        color = if (isActive) MalColors.TextSecondary else MalColors.Border,
+                                        fontSize = 11.sp,
+                                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
+                                    )
+                                }
                             }
                         }
                     }

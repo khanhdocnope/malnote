@@ -41,7 +41,9 @@ Tài liệu chi tiết: [`doc/01-kien-truc.md`](doc/01-kien-truc.md),
   nhìn thấy khi gõ gần đáy trang.
 - **Đa trang tự động:** trang logic 18 dòng; gõ Enter quá ngưỡng hoặc dán văn
   bản dài sẽ tự chuyển phần tràn sang trang 2, 3… (chỉ báo `2/2`), không còn kẹt
-  ở trang 1.
+  ở trang 1. Các trang là những tờ giấy nền `#1C1C1E` bo góc xếp dọc, cách nhau
+  khoảng đen + nhãn `Trang N`: vuốt lên/xuống để xem lại trang trước, chạm trang
+  để soạn trang đó.
 - **Đổi tên ghi chú:** chạm tiêu đề hoặc menu `...` → *Đổi tên ghi chú*; tên
   thủ công không bị dòng đầu trang 0 ghi đè.
 - **Thùng rác:** xóa mềm có thể khôi phục hoặc xóa vĩnh viễn (có xác nhận).
