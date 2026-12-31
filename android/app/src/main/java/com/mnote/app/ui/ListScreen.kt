@@ -13,13 +13,19 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -109,6 +115,10 @@ fun ListScreen(
     var folderName by remember { mutableStateOf("Thư mục") }
     var overflowOpen by remember { mutableStateOf(false) }
 
+    var showTrash by remember { mutableStateOf(false) }
+    var trash by remember { mutableStateOf<List<NoteSummary>>(emptyList()) }
+    var pendingPurge by remember { mutableStateOf<NoteSummary?>(null) }
+
     fun loadPage(reset: Boolean) {
         scope.launch {
             loading = true
@@ -189,7 +199,20 @@ fun ListScreen(
         }
     }
 
-    Box(Modifier.fillMaxSize().background(MalColors.Bg)) {
+    suspend fun reloadTrash() {
+        trash = try { repo.listTrash() } catch (e: Exception) { emptyList() }
+    }
+    LaunchedEffect(showTrash) {
+        if (showTrash) reloadTrash()
+    }
+    LaunchedEffect(message) {
+        if (message != null) { delay(3000); message = null }
+    }
+    LaunchedEffect(error) {
+        if (error != null) { delay(5000); error = null }
+    }
+
+    Box(Modifier.fillMaxSize().background(MalColors.Bg).windowInsetsPadding(WindowInsets.safeDrawing)) {
         Column(Modifier.fillMaxSize()) {
             // Header
             Column(
@@ -203,8 +226,8 @@ fun ListScreen(
                 )
                 Text(
                     "$total ghi chú",
-                    fontFamily = FontFamily.Cursive,
-                    fontSize = 17.sp,
+                    fontFamily = FontFamily.SansSerif,
+                    fontSize = 15.sp,
                     color = MalColors.TextSecondary,
                 )
             }
@@ -239,6 +262,10 @@ fun ListScreen(
                         DropdownMenuItem(
                             text = { Text("Thư mục mới") },
                             onClick = { overflowOpen = false; showNewFolder = true },
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Thùng rác") },
+                            onClick = { overflowOpen = false; showTrash = true },
                         )
                     }
                 }
@@ -311,8 +338,8 @@ fun ListScreen(
                     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                         Text(
                             "Chưa có ghi chú nào",
-                            fontFamily = FontFamily.Cursive,
-                            fontSize = 22.sp,
+                            fontFamily = FontFamily.SansSerif,
+                            fontSize = 18.sp,
                             color = MalColors.TextSecondary,
                         )
                     }
@@ -437,6 +464,98 @@ fun ListScreen(
             },
             dismissButton = {
                 TextButton(onClick = { showNewFolder = false }) {
+                    Text("Hủy", color = MalColors.TextSecondary)
+                }
+            },
+        )
+    }
+
+    if (showTrash) {
+        AlertDialog(
+            onDismissRequest = { showTrash = false },
+            containerColor = MalColors.MenuBg,
+            title = { Text("Thùng rác", color = MalColors.TextPrimary, fontWeight = FontWeight.Bold) },
+            text = {
+                if (trash.isEmpty()) {
+                    Text("Thùng rác trống", color = MalColors.TextSecondary)
+                } else {
+                    Column(
+                        Modifier.fillMaxWidth().heightIn(max = 360.dp)
+                            .verticalScroll(rememberScrollState()),
+                    ) {
+                        trash.forEach { note ->
+                            Column(Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
+                                Text(
+                                    note.title.ifBlank { "(Không tiêu đề)" },
+                                    color = MalColors.TextPrimary,
+                                    fontSize = 16.sp,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    formatShortDate(note.updatedAt),
+                                    color = MalColors.TextSecondary,
+                                    fontSize = 12.sp,
+                                )
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    TextButton(onClick = {
+                                        scope.launch {
+                                            try {
+                                                repo.restoreNote(note.id)
+                                                message = "Đã khôi phục ghi chú"
+                                                reloadTrash()
+                                                loadPage(true)
+                                            } catch (e: Exception) {
+                                                error = e.message ?: "Khôi phục thất bại"
+                                            }
+                                        }
+                                    }) { Text("Khôi phục", color = MalColors.Accent) }
+                                    TextButton(onClick = { pendingPurge = note }) {
+                                        Text("Xóa vĩnh viễn", color = Color(0xFFFF8A80))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showTrash = false }) {
+                    Text("Đóng", color = MalColors.TextSecondary)
+                }
+            },
+        )
+    }
+
+    val purgeTarget = pendingPurge
+    if (purgeTarget != null) {
+        AlertDialog(
+            onDismissRequest = { pendingPurge = null },
+            containerColor = MalColors.MenuBg,
+            title = { Text("Xóa vĩnh viễn?", color = MalColors.TextPrimary, fontWeight = FontWeight.Bold) },
+            text = {
+                Text(
+                    "Ghi chú \"${purgeTarget.title.ifBlank { "(Không tiêu đề)" }}\" sẽ bị xóa hẳn và không thể khôi phục.",
+                    color = MalColors.TextPrimary,
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val id = purgeTarget.id
+                    pendingPurge = null
+                    scope.launch {
+                        try {
+                            repo.purgeNote(id)
+                            message = "Đã xóa vĩnh viễn"
+                            reloadTrash()
+                        } catch (e: Exception) {
+                            error = e.message ?: "Xóa thất bại"
+                        }
+                    }
+                }) { Text("Xóa", color = Color(0xFFFF8A80)) }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingPurge = null }) {
                     Text("Hủy", color = MalColors.TextSecondary)
                 }
             },

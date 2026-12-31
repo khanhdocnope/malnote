@@ -74,8 +74,20 @@ class NoteRepository(context: Context) {
     suspend fun reorderPages(noteId: String, orderedPageIds: List<String>) =
         withContext(Dispatchers.IO) { core.reorderPages(noteId, orderedPageIds) }
 
+    suspend fun setTitle(noteId: String, title: String) =
+        withContext(Dispatchers.IO) { core.setTitle(noteId, title) }
+
     suspend fun setStarred(noteId: String, starred: Boolean) =
         withContext(Dispatchers.IO) { core.setStarred(noteId, starred) }
+
+    suspend fun listTrash(): List<NoteSummary> =
+        withContext(Dispatchers.IO) { core.listTrash() }
+
+    suspend fun restoreNote(noteId: String) =
+        withContext(Dispatchers.IO) { core.restoreNote(noteId) }
+
+    suspend fun purgeNote(noteId: String) =
+        withContext(Dispatchers.IO) { core.purgeNote(noteId) }
 
     suspend fun setTemplate(noteId: String, template: String) =
         withContext(Dispatchers.IO) { core.setTemplate(noteId, template) }

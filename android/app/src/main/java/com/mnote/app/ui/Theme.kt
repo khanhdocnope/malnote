@@ -35,12 +35,26 @@ object MalColors {
     val FabBg = Color(0xFF3A3A3C)
 }
 
-private val Handwritten = FontFamily.Cursive
-
+// Plain, highly readable system fonts. Cursive was removed: it lacked proper
+// Vietnamese diacritics and was hard to read on an AMOLED black background.
+// All three families are system fonts (Roboto / Noto), so no font files are
+// bundled and Vietnamese text renders correctly everywhere.
 private val Typography = Typography(
-    displayLarge = TextStyle(fontFamily = Handwritten, fontSize = 40.sp),
-    titleLarge = TextStyle(fontFamily = Handwritten, fontSize = 26.sp),
-    titleMedium = TextStyle(fontFamily = FontFamily.SansSerif, fontWeight = FontWeight.SemiBold, fontSize = 16.sp),
+    displayLarge = TextStyle(
+        fontFamily = FontFamily.SansSerif,
+        fontWeight = FontWeight.SemiBold,
+        fontSize = 38.sp,
+    ),
+    titleLarge = TextStyle(
+        fontFamily = FontFamily.SansSerif,
+        fontWeight = FontWeight.SemiBold,
+        fontSize = 24.sp,
+    ),
+    titleMedium = TextStyle(
+        fontFamily = FontFamily.SansSerif,
+        fontWeight = FontWeight.SemiBold,
+        fontSize = 16.sp,
+    ),
     bodyLarge = TextStyle(fontFamily = FontFamily.SansSerif, fontSize = 16.sp),
     bodyMedium = TextStyle(fontFamily = FontFamily.SansSerif, fontSize = 14.sp),
     labelMedium = TextStyle(fontFamily = FontFamily.SansSerif, fontSize = 12.sp),

@@ -91,6 +91,7 @@ fun OverflowMenu(
     onSortPages: () -> Unit,
     onTemplate: () -> Unit,
     onPageSettings: () -> Unit,
+    onRename: () -> Unit,
     onFullscreen: () -> Unit,
     onTag: () -> Unit,
     onSaveAsFile: () -> Unit,
@@ -124,6 +125,7 @@ fun OverflowMenu(
 
             DashedDivider(Modifier.padding(vertical = 6.dp))
 
+            MenuTextRow("Đổi tên ghi chú") { onRename() }
             MenuTextRow("Toàn màn hình") { onFullscreen() }
             MenuTextRow("Tag") { onTag() }
             MenuTextRow("Lưu dưới dạng file") { onSaveAsFile() }

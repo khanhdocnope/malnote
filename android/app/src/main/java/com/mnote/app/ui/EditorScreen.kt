@@ -8,6 +8,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.MediaRecorder
 import android.net.Uri
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -17,23 +18,33 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -48,6 +59,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
@@ -56,14 +68,20 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
@@ -73,6 +91,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import uniffi.note_core.AttachmentDto
 import uniffi.note_core.NoteDetail
 import uniffi.note_core.PageDto
@@ -82,12 +101,44 @@ import java.io.File
 private val FONT_SIZES = listOf(13, 15, 17, 20, 24)
 private val ALIGNS = listOf(TextAlign.Start, TextAlign.Center, TextAlign.End)
 private val TEMPLATES = listOf("blank", "lined", "grid", "dotted")
+private val FONT_FAMILIES = listOf(FontFamily.SansSerif, FontFamily.Serif, FontFamily.Monospace)
+private val FONT_FAMILY_LABELS = listOf("Nét đều", "Có chân", "Đơn cách")
 
-private fun insertAtCursor(value: TextFieldValue, insertion: String): TextFieldValue {
-    val start = minOf(value.selection.start, value.selection.end)
-    val end = maxOf(value.selection.start, value.selection.end)
-    val newText = value.text.substring(0, start) + insertion + value.text.substring(end)
-    return TextFieldValue(newText, TextRange(start + insertion.length))
+/** Number of text lines that fit on one logical page before overflow goes to the next page. */
+private const val PAGE_LINES = 18
+
+/**
+ * Insert a checklist item without stacking markers. If the cursor is on an
+ * empty line, the line becomes "- [ ] "; otherwise a new checklist line is
+ * inserted at the cursor (replacing any selection).
+ */
+private fun insertChecklist(value: TextFieldValue): TextFieldValue {
+    val text = value.text
+    val selStart = minOf(value.selection.start, value.selection.end).coerceIn(0, text.length)
+    val selEnd = maxOf(value.selection.start, value.selection.end).coerceIn(0, text.length)
+    val lineStart = if (selStart == 0) 0 else text.lastIndexOf('\n', selStart - 1) + 1
+    val lineEnd = text.indexOf('\n', selStart).let { if (it < 0) text.length else it }
+    val lineText = text.substring(lineStart, lineEnd)
+    if (selStart == selEnd && lineText.isBlank()) {
+        val newText = text.substring(0, lineStart) + "- [ ] " + text.substring(lineEnd)
+        return TextFieldValue(newText, TextRange(lineStart + 6))
+    }
+    val newText = text.substring(0, selStart) + "\n- [ ] " + text.substring(selEnd)
+    return TextFieldValue(newText, TextRange(selStart + 7))
+}
+
+/** Insert a single new line, unless the cursor is already on an empty line. */
+private fun insertNewLine(value: TextFieldValue): TextFieldValue {
+    val text = value.text
+    val selStart = minOf(value.selection.start, value.selection.end).coerceIn(0, text.length)
+    val selEnd = maxOf(value.selection.start, value.selection.end).coerceIn(0, text.length)
+    if (selStart == selEnd) {
+        val lineStart = if (selStart == 0) 0 else text.lastIndexOf('\n', selStart - 1) + 1
+        val lineEnd = text.indexOf('\n', selStart).let { if (it < 0) text.length else it }
+        if (text.substring(lineStart, lineEnd).isBlank()) return value
+    }
+    val newText = text.substring(0, selStart) + "\n" + text.substring(selEnd)
+    return TextFieldValue(newText, TextRange(selStart + 1))
 }
 
 private fun strokesToJson(strokes: List<List<Offset>>): String {
@@ -107,9 +158,24 @@ private fun strokesToJson(strokes: List<List<Offset>>): String {
 
 private fun strokesFromJson(json: String?): List<List<Offset>> {
     if (json.isNullOrBlank()) return emptyList()
-    val nums = Regex("""-?\d+""").findAll(json).map { it.value.toFloat() }.toList()
-    val points = nums.chunked(2).filter { it.size == 2 }.map { Offset(it[0], it[1]) }
-    return if (points.isEmpty()) emptyList() else listOf(points)
+    return try {
+        val arr = JSONArray(json)
+        val strokes = mutableListOf<List<Offset>>()
+        for (i in 0 until arr.length()) {
+            val s = arr.optJSONArray(i) ?: continue
+            val pts = mutableListOf<Offset>()
+            for (j in 0 until s.length()) {
+                val p = s.optJSONArray(j) ?: continue
+                if (p.length() >= 2) {
+                    pts.add(Offset(p.optDouble(0).toFloat(), p.optDouble(1).toFloat()))
+                }
+            }
+            if (pts.isNotEmpty()) strokes.add(pts)
+        }
+        strokes
+    } catch (e: Exception) {
+        emptyList()
+    }
 }
 
 private fun decodeSampled(path: String, maxDim: Int = 1024): Bitmap? {
@@ -123,6 +189,15 @@ private fun decodeSampled(path: String, maxDim: Int = 1024): Bitmap? {
     return BitmapFactory.decodeFile(path, opts)
 }
 
+private fun openAttachment(context: Context, file: File, mime: String) {
+    val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+    val intent = Intent(Intent.ACTION_VIEW).apply {
+        setDataAndType(uri, mime.ifBlank { "*/*" })
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    }
+    context.startActivity(Intent.createChooser(intent, "Mở đính kèm"))
+}
+
 /** Reference images 2 & 5: editor with top bar, page indicator and bottom toolbar. */
 @Composable
 fun EditorScreen(
@@ -132,6 +207,9 @@ fun EditorScreen(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val textMeasurer = rememberTextMeasurer()
+    val scrollState = rememberScrollState()
+    val density = LocalDensity.current
 
     var detail by remember(noteId) { mutableStateOf<NoteDetail?>(null) }
     var pageIndex by remember(noteId) { mutableIntStateOf(0) }
@@ -149,14 +227,22 @@ fun EditorScreen(
     var showTemplate by remember { mutableStateOf(false) }
     var showExportFormat by remember { mutableStateOf(false) }
     var showSortPages by remember { mutableStateOf(false) }
+    var showFormat by remember { mutableStateOf(false) }
+    var showRename by remember { mutableStateOf(false) }
+    var renameText by remember { mutableStateOf("") }
     var sortIds by remember { mutableStateOf<List<String>>(emptyList()) }
+    var leaving by remember { mutableStateOf(false) }
+    var switching by remember { mutableStateOf(false) }
 
-    var fontSizeIdx by remember { mutableIntStateOf(2) } // 17sp, như ảnh mẫu
-    var alignIdx by remember { mutableIntStateOf(0) }
-    var bold by remember { mutableStateOf(false) }
+    var fontSizeIdx by remember(noteId) { mutableIntStateOf(2) } // 17sp, như ảnh mẫu
+    var fontFamilyIdx by remember(noteId) { mutableIntStateOf(0) }
+    var alignIdx by remember(noteId) { mutableIntStateOf(0) }
+    var bold by remember(noteId) { mutableStateOf(false) }
     var drawMode by remember { mutableStateOf(false) }
     var strokes by remember(noteId) { mutableStateOf<List<List<Offset>>>(emptyList()) }
     var currentStroke by remember { mutableStateOf<List<Offset>>(emptyList()) }
+    var layoutResult by remember { mutableStateOf<TextLayoutResult?>(null) }
+    var viewportHeightPx by remember { mutableIntStateOf(0) }
 
     var allTags by remember { mutableStateOf<List<TagDto>>(emptyList()) }
     var pendingCameraFile by remember { mutableStateOf<File?>(null) }
@@ -164,16 +250,89 @@ fun EditorScreen(
     var recordingFile by remember { mutableStateOf<File?>(null) }
     var recording by remember { mutableStateOf(false) }
 
+    val fontSize = FONT_SIZES[fontSizeIdx]
+    val fontFamily = FONT_FAMILIES[fontFamilyIdx]
+    val lineHeightSp = fontSize * 1.5f
+    val editorStyle = TextStyle(
+        color = MalColors.TextPrimary,
+        fontSize = fontSize.sp,
+        lineHeight = lineHeightSp.sp,
+        fontFamily = fontFamily,
+        fontWeight = if (bold) FontWeight.Bold else FontWeight.Normal,
+        textAlign = ALIGNS[alignIdx],
+    )
+
     val currentPage: PageDto? = detail?.pages?.getOrNull(pageIndex)
 
-    fun goToPage(index: Int) {
-        val target = detail?.pages?.getOrNull(index) ?: return
+    fun applyPage(pages: List<PageDto>, index: Int) {
+        val target = pages.getOrNull(index) ?: return
         pageIndex = index
         loadedPageId = target.id
         savedText = target.bodyText
         field = TextFieldValue(target.bodyText, TextRange(target.bodyText.length))
         strokes = strokesFromJson(target.strokesJson)
         currentStroke = emptyList()
+        layoutResult = null
+    }
+
+    suspend fun flushCurrentPage() {
+        val pid = loadedPageId ?: return
+        val text = field.text
+        if (text != savedText) {
+            repo.savePageText(noteId, pid, text)
+            savedText = text
+        }
+    }
+
+    fun finishAndBack() {
+        if (leaving) return
+        leaving = true
+        val pid = loadedPageId
+        val text = field.text
+        if (pid == null || text == savedText) {
+            onBack()
+            return
+        }
+        scope.launch {
+            try {
+                repo.savePageText(noteId, pid, text)
+            } catch (e: Exception) {
+                error = e.message ?: "Lưu thất bại"
+            }
+            onBack()
+        }
+    }
+
+    fun switchPage(index: Int) {
+        val d = detail ?: return
+        if (index !in d.pages.indices || index == pageIndex || switching) return
+        switching = true
+        scope.launch {
+            try {
+                flushCurrentPage()
+                val refreshed = repo.getNote(noteId)
+                detail = refreshed
+                applyPage(refreshed.pages, index)
+            } catch (e: Exception) {
+                error = e.message ?: "Không mở được trang"
+            }
+            switching = false
+        }
+    }
+
+    fun addNewPage() {
+        scope.launch {
+            try {
+                flushCurrentPage()
+                val created = repo.addPage(noteId)
+                val refreshed = repo.getNote(noteId)
+                detail = refreshed
+                val idx = refreshed.pages.indexOfFirst { it.id == created.id }
+                applyPage(refreshed.pages, if (idx >= 0) idx else refreshed.pages.lastIndex)
+            } catch (e: Exception) {
+                error = e.message ?: "Thêm trang thất bại"
+            }
+        }
     }
 
     fun refreshDetail() {
@@ -366,33 +525,32 @@ fun EditorScreen(
         }
     }
 
+    BackHandler { finishAndBack() }
+
     // Initial load
     LaunchedEffect(noteId) {
         try {
             val loaded = repo.getNote(noteId)
             detail = loaded
-            val first = loaded.pages.firstOrNull()
-            if (first != null) {
-                loadedPageId = first.id
-                savedText = first.bodyText
-                field = TextFieldValue(first.bodyText, TextRange(first.bodyText.length))
-                strokes = strokesFromJson(first.strokesJson)
-            }
-            pageIndex = 0
+            applyPage(loaded.pages, 0)
         } catch (e: Exception) {
             error = e.message ?: "Không tải được ghi chú"
         }
     }
 
-    // Debounced autosave (500ms) into the Rust core; undo stack lives there too.
-    LaunchedEffect(field.text) {
+    // Debounced autosave (600ms) into the Rust core; undo stack lives there too.
+    // Captures a snapshot of (page id, text) so a slow save can never write the
+    // wrong page's text after the user switched pages.
+    LaunchedEffect(loadedPageId, field.text) {
         val pid = loadedPageId ?: return@LaunchedEffect
-        if (detail == null || field.text == savedText) return@LaunchedEffect
+        if (detail == null) return@LaunchedEffect
+        val text = field.text
+        if (text == savedText) return@LaunchedEffect
         delay(600)
         try {
-            repo.savePageText(noteId, pid, field.text)
-            savedText = field.text
+            repo.savePageText(noteId, pid, text)
             detail = repo.getNote(noteId)
+            if (loadedPageId == pid) savedText = text
         } catch (e: Exception) {
             error = e.message ?: "Lưu thất bại"
         }
@@ -403,8 +561,44 @@ fun EditorScreen(
             allTags = try { repo.listTags() } catch (e: Exception) { emptyList() }
         }
     }
+    LaunchedEffect(message) {
+        if (message != null) { delay(3000); message = null }
+    }
+    LaunchedEffect(error) {
+        if (error != null) { delay(5000); error = null }
+    }
 
-    Box(Modifier.fillMaxSize().background(MalColors.Bg)) {
+    // Keep the cursor (the line being typed) visible above the keyboard:
+    // when the cursor line would fall below or above the visible viewport,
+    // scroll just enough to bring it back, with a 20dp comfort margin.
+    LaunchedEffect(field.selection, layoutResult, viewportHeightPx, pageIndex) {
+        val lay = layoutResult ?: return@LaunchedEffect
+        if (viewportHeightPx <= 0) return@LaunchedEffect
+        val cursor = field.selection.end.coerceIn(0, field.text.length)
+        val line = lay.getLineForOffset(cursor)
+        val padTop = with(density) { 14.dp.toPx() }
+        val margin = with(density) { 20.dp.toPx() }
+        val top = lay.getLineTop(line) + padTop
+        val bottom = lay.getLineBottom(line) + padTop
+        val visibleTop = scrollState.value.toFloat()
+        val visibleBottom = visibleTop + viewportHeightPx
+        val target = when {
+            bottom + margin > visibleBottom -> bottom + margin - viewportHeightPx
+            top - margin < visibleTop -> top - margin
+            else -> null
+        }
+        if (target != null) {
+            val clamped = target.toInt().coerceIn(0, scrollState.maxValue)
+            if (clamped != scrollState.value) scrollState.animateScrollTo(clamped)
+        }
+    }
+
+    Box(
+        Modifier
+            .fillMaxSize()
+            .background(MalColors.Bg)
+            .windowInsetsPadding(WindowInsets.safeDrawing)
+    ) {
         val d = detail
         when {
             d == null && error == null -> {
@@ -420,14 +614,12 @@ fun EditorScreen(
             else -> {
                 Column(Modifier.fillMaxSize()) {
                     if (!fullscreen) {
-                        // Top bar
+                        // Top bar — title is tappable to rename the note.
                         Row(
-                            Modifier.fillMaxWidth().height(56.dp)
-                                .background(MalColors.Bg)
-                                .border(0.dp, Color.Transparent),
+                            Modifier.fillMaxWidth().height(56.dp).background(MalColors.Bg),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            IconButton(onClick = onBack) {
+                            IconButton(onClick = { finishAndBack() }) {
                                 VecIcon(MalIcons.Back, "Quay lại")
                             }
                             Text(
@@ -437,7 +629,15 @@ fun EditorScreen(
                                 fontWeight = FontWeight.SemiBold,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f).padding(horizontal = 4.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .padding(horizontal = 4.dp)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .clickable {
+                                        renameText = d.title
+                                        showRename = true
+                                    }
+                                    .padding(horizontal = 4.dp, vertical = 8.dp),
                             )
                             IconButton(onClick = { readingMode = !readingMode }) {
                                 Box(
@@ -458,157 +658,334 @@ fun EditorScreen(
                         Box(Modifier.fillMaxWidth().height(1.dp).background(MalColors.Border))
                     }
 
-                    // Page body
-                    Box(
+                    // Page viewport: the page itself has a fixed logical height
+                    // (PAGE_LINES lines); this viewport scrolls when the keyboard
+                    // shrinks it, and the cursor is kept in view automatically.
+                    BoxWithConstraints(
                         Modifier
                             .fillMaxWidth()
                             .weight(1f)
-                            .pointerInput(currentPage?.id) {
-                                var dragTotal = 0f
-                                detectHorizontalDragGestures(
-                                    onDragStart = { dragTotal = 0f },
-                                    onDragEnd = {
-                                        when {
-                                            dragTotal < -120f -> goToPage(pageIndex + 1)
-                                            dragTotal > 120f -> goToPage(pageIndex - 1)
-                                        }
-                                    },
-                                    onHorizontalDrag = { _, dragAmount -> dragTotal += dragAmount },
-                                )
-                            },
+                            .onSizeChanged { viewportHeightPx = it.height }
                     ) {
-                        if (d.template == "lined") {
-                            Canvas(Modifier.fillMaxSize()) {
-                                val step = (FONT_SIZES[fontSizeIdx].toFloat() * 1.6f).dp.toPx()
-                                var y = step
-                                while (y < size.height) {
-                                    drawLine(MalColors.Border.copy(alpha = 0.5f), Offset(0f, y), Offset(size.width, y), 1f)
-                                    y += step
+                        val horizontalPad = 20.dp
+                        val verticalPad = 14.dp
+                        val contentWidthPx = with(density) {
+                            (maxWidth - horizontalPad * 2f).coerceAtLeast(1.dp).toPx()
+                        }
+                        val fontSizePx = with(density) { fontSize.sp.toPx() }
+                        val lineHeightPx = with(density) { lineHeightSp.sp.toPx() }
+                        val verticalPadPx = with(density) { verticalPad.toPx() }
+                        val pageHeight = with(density) { (lineHeightSp * PAGE_LINES).sp.toDp() } +
+                            verticalPad * 2f
+                        val maxWidthPx = contentWidthPx.toInt().coerceAtLeast(1)
+
+                        fun applyTextChange(newValue: TextFieldValue) {
+                            val note = detail ?: return
+                            val activeIndex = pageIndex
+                            if (activeIndex !in note.pages.indices) {
+                                field = newValue
+                                return
+                            }
+                            val text = newValue.text
+                            // Fast path: even if every char were 1.35em wide, the
+                            // text could not exceed PAGE_LINES lines -> no measuring.
+                            val minCharsPerLine =
+                                (contentWidthPx / (fontSizePx * 1.35f)).toInt().coerceAtLeast(1)
+                            if (text.isEmpty() ||
+                                ('\t' !in text && text.length <= minCharsPerLine * PAGE_LINES)
+                            ) {
+                                field = newValue
+                                return
+                            }
+                            val layout = textMeasurer.measure(
+                                text = AnnotatedString(text),
+                                style = editorStyle,
+                                constraints = Constraints(maxWidth = maxWidthPx),
+                            )
+                            if (layout.lineCount <= PAGE_LINES) {
+                                field = newValue
+                                return
+                            }
+
+                            // Overflow: split the active page at the start of line
+                            // PAGE_LINES+1 and cascade the tail into following pages.
+                            val pageTexts = note.pages.map { it.bodyText }.toMutableList()
+                            pageTexts[activeIndex] = text
+                            var cursorPage = activeIndex
+                            var cursorOffset = newValue.selection.end.coerceIn(0, text.length)
+                            var idx = activeIndex
+                            var guard = 0
+                            while (idx < pageTexts.size && guard < 300) {
+                                guard++
+                                val t = pageTexts[idx]
+                                val lay = if (idx == activeIndex) layout else textMeasurer.measure(
+                                    text = AnnotatedString(t),
+                                    style = editorStyle,
+                                    constraints = Constraints(maxWidth = maxWidthPx),
+                                )
+                                if (lay.lineCount <= PAGE_LINES) {
+                                    idx++
+                                    continue
+                                }
+                                val splitOff = lay.getLineStart(PAGE_LINES)
+                                if (splitOff <= 0) {
+                                    idx++
+                                    continue
+                                }
+                                val head = t.substring(0, splitOff)
+                                val tail = t.substring(splitOff)
+                                pageTexts[idx] = head
+                                if (idx + 1 < pageTexts.size) {
+                                    pageTexts[idx + 1] = tail + pageTexts[idx + 1]
+                                } else {
+                                    pageTexts.add(tail)
+                                }
+                                if (cursorPage == idx && cursorOffset >= splitOff) {
+                                    cursorPage = idx + 1
+                                    cursorOffset -= splitOff
+                                }
+                                idx++
+                            }
+
+                            val existingCount = note.pages.size
+                            val now = System.currentTimeMillis()
+                            val optimisticPages = pageTexts.mapIndexed { i, t ->
+                                if (i < existingCount) {
+                                    note.pages[i].copy(bodyText = t)
+                                } else {
+                                    PageDto(
+                                        id = "pending-$i",
+                                        noteId = noteId,
+                                        pageIndex = i.toLong(),
+                                        bodyText = t,
+                                        strokesJson = null,
+                                        updatedAt = now,
+                                    )
+                                }
+                            }
+                            detail = note.copy(
+                                pages = optimisticPages,
+                                pageCount = optimisticPages.size.toLong(),
+                            )
+                            val targetText = pageTexts.getOrElse(cursorPage) { "" }
+                            pageIndex = cursorPage
+                            loadedPageId = if (cursorPage < existingCount) {
+                                note.pages[cursorPage].id
+                            } else {
+                                null
+                            }
+                            savedText = targetText
+                            field = TextFieldValue(
+                                targetText,
+                                TextRange(cursorOffset.coerceIn(0, targetText.length)),
+                            )
+                            strokes = if (cursorPage < existingCount) {
+                                strokesFromJson(note.pages[cursorPage].strokesJson)
+                            } else {
+                                emptyList()
+                            }
+                            layoutResult = null
+
+                            scope.launch {
+                                try {
+                                    for (i in 0 until minOf(existingCount, pageTexts.size)) {
+                                        val old = note.pages[i]
+                                        if (!old.id.startsWith("pending-") &&
+                                            old.bodyText != pageTexts[i]
+                                        ) {
+                                            repo.savePageText(noteId, old.id, pageTexts[i])
+                                        }
+                                    }
+                                    for (i in existingCount until pageTexts.size) {
+                                        val created = repo.addPage(noteId)
+                                        if (pageTexts[i].isNotEmpty()) {
+                                            repo.savePageText(noteId, created.id, pageTexts[i])
+                                        }
+                                    }
+                                    val refreshed = repo.getNote(noteId)
+                                    detail = refreshed
+                                    if (pageIndex == cursorPage) {
+                                        val targetPage = refreshed.pages.getOrNull(cursorPage)
+                                        if (targetPage != null) {
+                                            loadedPageId = targetPage.id
+                                            if (field.text == targetText) {
+                                                savedText = targetText
+                                                strokes = strokesFromJson(targetPage.strokesJson)
+                                            }
+                                        }
+                                    }
+                                } catch (e: Exception) {
+                                    error = e.message ?: "Lưu trang thất bại"
                                 }
                             }
                         }
-                        Column(Modifier.fillMaxSize().padding(horizontal = 20.dp, vertical = 16.dp)) {
-                            androidx.compose.foundation.text.BasicTextField(
-                                value = field,
-                                onValueChange = { field = it },
-                                readOnly = readingMode || drawMode,
-                                textStyle = TextStyle(
-                                    color = MalColors.TextPrimary,
-                                    fontSize = FONT_SIZES[fontSizeIdx].sp,
-                                    lineHeight = (FONT_SIZES[fontSizeIdx] * 1.5f).sp,
-                                    fontFamily = FontFamily.Cursive,
-                                    fontWeight = if (bold) FontWeight.Bold else FontWeight.Normal,
-                                    textAlign = ALIGNS[alignIdx],
-                                ),
-                                cursorBrush = SolidColor(MalColors.TextPrimary),
-                                modifier = Modifier.fillMaxWidth().weight(1f),
-                            )
-                            PageAttachments(repo, d.attachments.filter { it.pageId == currentPage?.id })
-                        }
 
-                        if (drawMode) {
-                            Canvas(
-                                Modifier
-                                    .fillMaxSize()
-                                    .pointerInput(Unit) {
-                                        detectDragGestures(
-                                            onDragStart = { offset -> currentStroke = listOf(offset) },
-                                            onDrag = { change, _ -> currentStroke = currentStroke + change.position },
-                                            onDragEnd = {
-                                                if (currentStroke.isNotEmpty()) {
-                                                    strokes = strokes + listOf(currentStroke)
-                                                    currentStroke = emptyList()
-                                                    val pid = currentPage?.id
-                                                    if (pid != null) {
-                                                        scope.launch {
-                                                            try {
-                                                                repo.savePageStrokes(noteId, pid, strokesToJson(strokes))
-                                                            } catch (e: Exception) {
-                                                                error = e.message ?: "Lưu nét vẽ thất bại"
-                                                            }
-                                                        }
+                        Box(Modifier.fillMaxSize().verticalScroll(scrollState)) {
+                            Column(Modifier.fillMaxWidth()) {
+                                Box(
+                                    Modifier
+                                        .fillMaxWidth()
+                                        .height(pageHeight)
+                                        .drawBehind {
+                                            val rule = MalColors.Border.copy(alpha = 0.45f)
+                                            when (d.template) {
+                                                "lined" -> {
+                                                    var y = verticalPadPx + lineHeightPx
+                                                    while (y < size.height) {
+                                                        drawLine(rule, Offset(0f, y), Offset(size.width, y), 1f)
+                                                        y += lineHeightPx
                                                     }
                                                 }
-                                            },
-                                        )
-                                    },
-                            ) {
-                                val all: List<List<Offset>> =
-                                    if (currentStroke.isEmpty()) strokes else strokes + listOf(currentStroke)
-                                all.forEach { stroke ->
-                                    if (stroke.size > 1) {
-                                        val path = Path().apply {
-                                            moveTo(stroke.first().x, stroke.first().y)
-                                            stroke.drop(1).forEach { lineTo(it.x, it.y) }
+                                                "grid" -> {
+                                                    var y = verticalPadPx + lineHeightPx
+                                                    while (y < size.height) {
+                                                        drawLine(rule, Offset(0f, y), Offset(size.width, y), 1f)
+                                                        y += lineHeightPx
+                                                    }
+                                                    var x = lineHeightPx
+                                                    while (x < size.width) {
+                                                        drawLine(rule, Offset(x, 0f), Offset(x, size.height), 1f)
+                                                        x += lineHeightPx
+                                                    }
+                                                }
+                                                "dotted" -> {
+                                                    var y = verticalPadPx + lineHeightPx
+                                                    while (y < size.height) {
+                                                        var x = lineHeightPx
+                                                        while (x < size.width) {
+                                                            drawCircle(rule, radius = 1.5f, center = Offset(x, y))
+                                                            x += lineHeightPx
+                                                        }
+                                                        y += lineHeightPx
+                                                    }
+                                                }
+                                            }
                                         }
-                                        drawPath(path, MalColors.TextPrimary, style = Stroke(width = 3f))
-                                    }
-                                }
-                            }
-                        }
+                                ) {
+                                    androidx.compose.foundation.text.BasicTextField(
+                                        value = field,
+                                        onValueChange = { newValue -> applyTextChange(newValue) },
+                                        readOnly = readingMode || drawMode,
+                                        textStyle = editorStyle,
+                                        cursorBrush = SolidColor(MalColors.TextPrimary),
+                                        onTextLayout = { layoutResult = it },
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .padding(horizontal = horizontalPad, vertical = verticalPad),
+                                    )
 
-                        // Page indicator 1/2 (bottom-right of the page) + add-page button
-                        Row(
-                            Modifier.align(Alignment.BottomEnd).padding(end = 14.dp, bottom = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text(
-                                "${pageIndex + 1}/${d.pages.size.coerceAtLeast(1)}",
-                                color = MalColors.TextSecondary,
-                                fontSize = 11.sp,
-                            )
-                            TextButton(onClick = {
-                                scope.launch {
-                                    try {
-                                        val newPage = repo.addPage(noteId)
-                                        detail = repo.getNote(noteId)
-                                        goToPage(detail!!.pages.lastIndex)
-                                        @Suppress("UNUSED_VARIABLE") val unused = newPage
-                                    } catch (e: Exception) {
-                                        error = e.message ?: "Thêm trang thất bại"
+                                    if (drawMode) {
+                                        Canvas(
+                                            Modifier
+                                                .matchParentSize()
+                                                .pointerInput(currentPage?.id) {
+                                                    detectDragGestures(
+                                                        onDragStart = { offset -> currentStroke = listOf(offset) },
+                                                        onDrag = { change, _ -> currentStroke = currentStroke + change.position },
+                                                        onDragEnd = {
+                                                            if (currentStroke.isNotEmpty()) {
+                                                                strokes = strokes + listOf(currentStroke)
+                                                                currentStroke = emptyList()
+                                                                val pid = currentPage?.id
+                                                                if (pid != null) {
+                                                                    scope.launch {
+                                                                        try {
+                                                                            repo.savePageStrokes(noteId, pid, strokesToJson(strokes))
+                                                                        } catch (e: Exception) {
+                                                                            error = e.message ?: "Lưu nét vẽ thất bại"
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                        },
+                                                    )
+                                                },
+                                        ) {
+                                            val all: List<List<Offset>> =
+                                                if (currentStroke.isEmpty()) strokes else strokes + listOf(currentStroke)
+                                            all.forEach { stroke ->
+                                                if (stroke.size > 1) {
+                                                    val path = Path().apply {
+                                                        moveTo(stroke.first().x, stroke.first().y)
+                                                        stroke.drop(1).forEach { lineTo(it.x, it.y) }
+                                                    }
+                                                    drawPath(path, MalColors.TextPrimary, style = Stroke(width = 3f))
+                                                }
+                                            }
+                                        }
                                     }
                                 }
-                            }) {
-                                Text("+ Trang", color = MalColors.TextSecondary, fontSize = 11.sp)
+
+                                PageAttachments(
+                                    repo = repo,
+                                    attachments = d.attachments.filter { it.pageId == currentPage?.id },
+                                    onError = { error = it },
+                                )
+                                Spacer(Modifier.height(16.dp))
                             }
                         }
                     }
 
-                    // Next-page peek with divider (like the reference)
+                    // Page indicator row — separate from the text area so it never
+                    // overlaps the note content. Left side previews the next page.
                     val nextPage = d.pages.getOrNull(pageIndex + 1)
-                    if (nextPage != null) {
-                        Box(
-                            Modifier
-                                .fillMaxWidth()
-                                .height(56.dp)
-                                .background(Color(0xFF0B0B0D))
-                                .clickable { goToPage(pageIndex + 1) }
-                                .padding(horizontal = 20.dp, vertical = 8.dp),
-                        ) {
-                            Box(Modifier.fillMaxWidth().height(1.dp).background(MalColors.Border))
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .height(36.dp)
+                            .padding(horizontal = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (nextPage != null) {
+                            val preview = nextPage.bodyText.lineSequence()
+                                .firstOrNull { it.isNotBlank() } ?: "(trống)"
                             Text(
-                                nextPage.bodyText,
-                                color = MalColors.TextSecondary.copy(alpha = 0.55f),
-                                fontFamily = FontFamily.Cursive,
-                                fontSize = 13.sp,
-                                maxLines = 2,
+                                "Trang ${pageIndex + 2}: $preview",
+                                color = MalColors.TextSecondary,
+                                fontSize = 12.sp,
+                                maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.padding(top = 6.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clickable { switchPage(pageIndex + 1) }
+                                    .padding(vertical = 8.dp),
                             )
+                        } else {
+                            Spacer(Modifier.weight(1f))
+                        }
+                        Text(
+                            "${pageIndex + 1}/${d.pages.size.coerceAtLeast(1)}",
+                            color = MalColors.TextSecondary,
+                            fontSize = 12.sp,
+                            modifier = Modifier.padding(horizontal = 6.dp),
+                        )
+                        TextButton(
+                            onClick = { addNewPage() },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                            modifier = Modifier.height(32.dp),
+                        ) {
+                            Text("+ Trang", color = MalColors.TextSecondary, fontSize = 12.sp)
                         }
                     }
 
                     if (!fullscreen) {
-                        // Bottom toolbar
+                        // Bottom toolbar — stays above the keyboard thanks to the
+                        // safeDrawing inset on the root Box.
                         Row(
-                            Modifier.fillMaxWidth().height(54.dp).background(MalColors.Surface),
+                            Modifier
+                                .fillMaxWidth()
+                                .height(52.dp)
+                                .background(MalColors.Surface)
+                                .horizontalScroll(rememberScrollState())
+                                .padding(horizontal = 6.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceEvenly,
+                            horizontalArrangement = Arrangement.spacedBy(2.dp),
                         ) {
                             ToolButton(MalIcons.ToolPen, "Bút vẽ", drawMode) { drawMode = !drawMode }
                             ToolButton(MalIcons.Checklist, "Checklist", false) {
                                 drawMode = false
-                                field = insertAtCursor(field, "- [ ] ")
+                                readingMode = false
+                                field = insertChecklist(field)
                             }
                             ToolButton(MalIcons.Align, "Căn lề", false) {
                                 alignIdx = (alignIdx + 1) % ALIGNS.size
@@ -616,9 +993,13 @@ fun EditorScreen(
                             ToolButton(MalIcons.FormatT, "Đậm", bold) { bold = !bold }
                             ToolButton(MalIcons.TextBox, "Hộp văn bản", false) {
                                 drawMode = false
-                                field = insertAtCursor(field, "\n\n")
+                                readingMode = false
+                                field = insertNewLine(field)
                             }
-                            TextButton(onClick = { fontSizeIdx = (fontSizeIdx + 1) % FONT_SIZES.size }) {
+                            TextButton(
+                                onClick = { showFormat = true },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                            ) {
                                 Text(
                                     "${FONT_SIZES[fontSizeIdx]} ▾",
                                     color = MalColors.TextPrimary,
@@ -629,10 +1010,13 @@ fun EditorScreen(
                                 scope.launch {
                                     try {
                                         val page = repo.undo(noteId)
-                                        if (page != null && page.id == loadedPageId) {
-                                            field = TextFieldValue(page.bodyText, TextRange(page.bodyText.length))
-                                            savedText = page.bodyText
-                                            detail = repo.getNote(noteId)
+                                        if (page != null) {
+                                            val refreshed = repo.getNote(noteId)
+                                            detail = refreshed
+                                            val idx = refreshed.pages.indexOfFirst { it.id == page.id }
+                                            if (idx >= 0) applyPage(refreshed.pages, idx)
+                                        } else {
+                                            message = "Không còn gì để hoàn tác"
                                         }
                                     } catch (e: Exception) {
                                         error = e.message ?: "Hoàn tác thất bại"
@@ -643,10 +1027,13 @@ fun EditorScreen(
                                 scope.launch {
                                     try {
                                         val page = repo.redo(noteId)
-                                        if (page != null && page.id == loadedPageId) {
-                                            field = TextFieldValue(page.bodyText, TextRange(page.bodyText.length))
-                                            savedText = page.bodyText
-                                            detail = repo.getNote(noteId)
+                                        if (page != null) {
+                                            val refreshed = repo.getNote(noteId)
+                                            detail = refreshed
+                                            val idx = refreshed.pages.indexOfFirst { it.id == page.id }
+                                            if (idx >= 0) applyPage(refreshed.pages, idx)
+                                        } else {
+                                            message = "Không còn gì để làm lại"
                                         }
                                     } catch (e: Exception) {
                                         error = e.message ?: "Làm lại thất bại"
@@ -668,77 +1055,6 @@ fun EditorScreen(
             }
         }
 
-        if (showOverflow && detail != null) {
-            OverflowMenu(
-                starred = detail!!.isStarred,
-                onDismiss = { showOverflow = false },
-                onSortPages = {
-                    showOverflow = false
-                    sortIds = detail!!.pages.map { it.id }
-                    showSortPages = true
-                },
-                onTemplate = { showOverflow = false; showTemplate = true },
-                onPageSettings = { showOverflow = false; showTemplate = true },
-                onFullscreen = { showOverflow = false; fullscreen = true },
-                onTag = { showOverflow = false; showTags = true },
-                onSaveAsFile = { showOverflow = false; showExportFormat = true },
-                onToggleStar = {
-                    val target = !detail!!.isStarred
-                    scope.launch {
-                        try {
-                            repo.setStarred(noteId, target)
-                            detail = repo.getNote(noteId)
-                        } catch (e: Exception) {
-                            error = e.message ?: "Đổi yêu thích thất bại"
-                        }
-                    }
-                },
-                onShare = { showOverflow = false; shareNote() },
-                onDelete = {
-                    showOverflow = false
-                    scope.launch {
-                        try {
-                            repo.softDelete(noteId)
-                            onBack()
-                        } catch (e: Exception) {
-                            error = e.message ?: "Xóa thất bại"
-                        }
-                    }
-                },
-            )
-        }
-
-        if (showAttach) {
-            AttachmentMenu(
-                onDismiss = { showAttach = false },
-                onPickImage = {
-                    showAttach = false
-                    photoLauncher.launch(
-                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                    )
-                },
-                onCamera = {
-                    showAttach = false
-                    if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA)
-                        == PackageManager.PERMISSION_GRANTED
-                    ) {
-                        launchCamera()
-                    } else {
-                        cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
-                    }
-                },
-                onPickPdf = { showAttach = false; pdfLauncher.launch(arrayOf("application/pdf")) },
-                onRecordVoice = { showAttach = false; toggleRecording() },
-                onPickAudio = { showAttach = false; audioLauncher.launch(arrayOf("audio/*")) },
-                onDraw = { showAttach = false; drawMode = true },
-                onTextBox = {
-                    showAttach = false
-                    drawMode = false
-                    field = insertAtCursor(field, "\n\n")
-                },
-            )
-        }
-
         if (fullscreen) {
             IconButton(
                 onClick = { fullscreen = false },
@@ -747,6 +1063,83 @@ fun EditorScreen(
                 VecIcon(MalIcons.More, "Thoát toàn màn hình", tint = MalColors.TextSecondary, size = 20.dp)
             }
         }
+    }
+
+    if (showOverflow && detail != null) {
+        OverflowMenu(
+            starred = detail!!.isStarred,
+            onDismiss = { showOverflow = false },
+            onSortPages = {
+                showOverflow = false
+                sortIds = detail!!.pages.map { it.id }
+                showSortPages = true
+            },
+            onTemplate = { showOverflow = false; showTemplate = true },
+            onPageSettings = { showOverflow = false; showTemplate = true },
+            onRename = {
+                showOverflow = false
+                renameText = detail?.title ?: ""
+                showRename = true
+            },
+            onFullscreen = { showOverflow = false; fullscreen = true },
+            onTag = { showOverflow = false; showTags = true },
+            onSaveAsFile = { showOverflow = false; showExportFormat = true },
+            onToggleStar = {
+                val target = !detail!!.isStarred
+                scope.launch {
+                    try {
+                        repo.setStarred(noteId, target)
+                        detail = repo.getNote(noteId)
+                    } catch (e: Exception) {
+                        error = e.message ?: "Đổi yêu thích thất bại"
+                    }
+                }
+            },
+            onShare = { showOverflow = false; shareNote() },
+            onDelete = {
+                showOverflow = false
+                scope.launch {
+                    try {
+                        repo.softDelete(noteId)
+                        onBack()
+                    } catch (e: Exception) {
+                        error = e.message ?: "Xóa thất bại"
+                    }
+                }
+            },
+        )
+    }
+
+    if (showAttach) {
+        AttachmentMenu(
+            onDismiss = { showAttach = false },
+            onPickImage = {
+                showAttach = false
+                photoLauncher.launch(
+                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                )
+            },
+            onCamera = {
+                showAttach = false
+                if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA)
+                    == PackageManager.PERMISSION_GRANTED
+                ) {
+                    launchCamera()
+                } else {
+                    cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+                }
+            },
+            onPickPdf = { showAttach = false; pdfLauncher.launch(arrayOf("application/pdf")) },
+            onRecordVoice = { showAttach = false; toggleRecording() },
+            onPickAudio = { showAttach = false; audioLauncher.launch(arrayOf("audio/*")) },
+            onDraw = { showAttach = false; drawMode = true },
+            onTextBox = {
+                showAttach = false
+                drawMode = false
+                readingMode = false
+                field = insertNewLine(field)
+            },
+        )
     }
 
     if (showTags && detail != null) {
@@ -768,6 +1161,145 @@ fun EditorScreen(
                         error = e.message ?: "Lưu tag thất bại"
                     }
                     showTags = false
+                }
+            },
+        )
+    }
+
+    if (showRename && detail != null) {
+        AlertDialog(
+            onDismissRequest = { showRename = false },
+            containerColor = MalColors.MenuBg,
+            title = { Text("Đổi tên ghi chú", color = MalColors.TextPrimary, fontWeight = FontWeight.Bold) },
+            text = {
+                OutlinedTextField(
+                    value = renameText,
+                    onValueChange = { renameText = it },
+                    placeholder = { Text("Tên ghi chú", color = MalColors.TextSecondary) },
+                    singleLine = true,
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedTextColor = MalColors.TextPrimary,
+                        unfocusedTextColor = MalColors.TextPrimary,
+                        focusedBorderColor = MalColors.Accent,
+                        unfocusedBorderColor = MalColors.Border,
+                        cursorColor = MalColors.Accent,
+                    ),
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val newTitle = renameText.trim()
+                    showRename = false
+                    scope.launch {
+                        try {
+                            repo.setTitle(noteId, newTitle)
+                            detail = repo.getNote(noteId)
+                            message = if (newTitle.isEmpty()) "Đã bỏ tên tự đặt" else "Đã đổi tên"
+                        } catch (e: Exception) {
+                            error = e.message ?: "Đổi tên thất bại"
+                        }
+                    }
+                }) { Text("Lưu", color = MalColors.Accent) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showRename = false }) {
+                    Text("Hủy", color = MalColors.TextSecondary)
+                }
+            },
+        )
+    }
+
+    if (showFormat) {
+        AlertDialog(
+            onDismissRequest = { showFormat = false },
+            containerColor = MalColors.MenuBg,
+            title = { Text("Định dạng", color = MalColors.TextPrimary, fontWeight = FontWeight.Bold) },
+            text = {
+                Column {
+                    Text("Phông chữ", color = MalColors.TextSecondary, fontSize = 13.sp)
+                    Row(
+                        Modifier.fillMaxWidth().padding(top = 8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        FONT_FAMILY_LABELS.forEachIndexed { idx, label ->
+                            val selected = idx == fontFamilyIdx
+                            Box(
+                                Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(if (selected) MalColors.SurfaceHigh else Color.Transparent)
+                                    .border(
+                                        1.dp,
+                                        if (selected) MalColors.Accent else MalColors.Border,
+                                        RoundedCornerShape(10.dp),
+                                    )
+                                    .clickable { fontFamilyIdx = idx }
+                                    .padding(vertical = 10.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    label,
+                                    color = if (selected) MalColors.Accent else MalColors.TextPrimary,
+                                    fontFamily = FONT_FAMILIES[idx],
+                                    fontSize = 14.sp,
+                                )
+                            }
+                        }
+                    }
+                    Text(
+                        "Cỡ chữ",
+                        color = MalColors.TextSecondary,
+                        fontSize = 13.sp,
+                        modifier = Modifier.padding(top = 16.dp),
+                    )
+                    Row(
+                        Modifier.fillMaxWidth().padding(top = 8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        FONT_SIZES.forEachIndexed { idx, size ->
+                            val selected = idx == fontSizeIdx
+                            Box(
+                                Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(if (selected) MalColors.SurfaceHigh else Color.Transparent)
+                                    .border(
+                                        1.dp,
+                                        if (selected) MalColors.Accent else MalColors.Border,
+                                        RoundedCornerShape(10.dp),
+                                    )
+                                    .clickable { fontSizeIdx = idx }
+                                    .padding(vertical = 10.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    "$size",
+                                    color = if (selected) MalColors.Accent else MalColors.TextPrimary,
+                                    fontSize = 14.sp,
+                                )
+                            }
+                        }
+                    }
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(top = 14.dp)
+                            .clickable { bold = !bold }
+                            .padding(vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("In đậm", color = MalColors.TextPrimary, fontSize = 15.sp, modifier = Modifier.weight(1f))
+                        Text(
+                            if (bold) "Bật" else "Tắt",
+                            color = if (bold) MalColors.Accent else MalColors.TextSecondary,
+                            fontSize = 14.sp,
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showFormat = false }) {
+                    Text("Xong", color = MalColors.Accent)
                 }
             },
         )
@@ -896,17 +1428,19 @@ fun EditorScreen(
             },
             confirmButton = {
                 TextButton(onClick = {
+                    showSortPages = false
                     scope.launch {
                         try {
+                            flushCurrentPage()
                             repo.reorderPages(noteId, sortIds)
-                            detail = repo.getNote(noteId)
-                            goToPage(0)
+                            val refreshed = repo.getNote(noteId)
+                            detail = refreshed
+                            applyPage(refreshed.pages, 0)
                             message = "Đã sắp xếp trang"
                         } catch (e: Exception) {
                             error = e.message ?: "Sắp xếp trang thất bại"
                         }
                     }
-                    showSortPages = false
                 }) { Text("Lưu", color = MalColors.Accent) }
             },
             dismissButton = {
@@ -940,10 +1474,27 @@ private fun ToolButton(iconRes: Int, desc: String, active: Boolean, onClick: () 
 }
 
 @Composable
-private fun PageAttachments(repo: NoteRepository, attachments: List<AttachmentDto>) {
+private fun PageAttachments(
+    repo: NoteRepository,
+    attachments: List<AttachmentDto>,
+    onError: (String) -> Unit,
+) {
     if (attachments.isEmpty()) return
+    val context = LocalContext.current
     val images = attachments.filter { it.kind == "IMAGE" || it.kind == "CAMERA" }
     val others = attachments.filter { it.kind != "IMAGE" && it.kind != "CAMERA" }
+    fun open(att: AttachmentDto) {
+        val file = repo.mediaFile(att.relPath)
+        if (!file.exists()) {
+            onError("Không tìm thấy tệp đính kèm")
+            return
+        }
+        try {
+            openAttachment(context, file, att.mime)
+        } catch (e: Exception) {
+            onError(e.message ?: "Không mở được đính kèm")
+        }
+    }
     Column(Modifier.fillMaxWidth().padding(top = 8.dp)) {
         if (images.isNotEmpty()) {
             LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -961,18 +1512,27 @@ private fun PageAttachments(repo: NoteRepository, attachments: List<AttachmentDt
                             modifier = Modifier
                                 .size(width = 190.dp, height = 130.dp)
                                 .clip(RoundedCornerShape(12.dp))
-                                .border(1.dp, MalColors.Border, RoundedCornerShape(12.dp)),
+                                .border(1.dp, MalColors.Border, RoundedCornerShape(12.dp))
+                                .clickable { open(att) },
                         )
                     }
                 }
             }
         }
         others.forEach { att ->
+            val label = when (att.kind) {
+                "PDF" -> "PDF"
+                "AUDIO" -> "Âm thanh"
+                else -> att.kind
+            }
             Text(
-                "• ${att.kind} · ${att.mime.ifBlank { "file" }} · ${(att.sizeBytes / 1024)} KB",
+                "• $label · ${att.mime.ifBlank { "file" }} · ${(att.sizeBytes / 1024)} KB",
                 color = MalColors.TextSecondary,
                 fontSize = 13.sp,
-                modifier = Modifier.padding(vertical = 3.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { open(att) }
+                    .padding(horizontal = 20.dp, vertical = 6.dp),
             )
         }
     }

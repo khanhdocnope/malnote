@@ -49,6 +49,7 @@ CREATE TABLE IF NOT EXISTS notes (
     id          TEXT PRIMARY KEY,
     folder_id   TEXT,
     title       TEXT NOT NULL DEFAULT '',
+    title_manual INTEGER NOT NULL DEFAULT 0,
     is_starred  INTEGER NOT NULL DEFAULT 0,
     is_deleted  INTEGER NOT NULL DEFAULT 0,
     page_count  INTEGER NOT NULL DEFAULT 0,
@@ -117,6 +118,29 @@ impl NoteCore {
         self.db
             .lock()
             .map_err(|_| NoteError::Db { msg: "db mutex poisoned".into() })
+    }
+
+    /// Add columns introduced after the first release to existing databases.
+    fn migrate(conn: &Connection) -> NoteResult<()> {
+        let mut has_title_manual = false;
+        {
+            let mut stmt = conn.prepare("PRAGMA table_info(notes)")?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let name: String = row.get(1)?;
+                if name == "title_manual" {
+                    has_title_manual = true;
+                    break;
+                }
+            }
+        }
+        if !has_title_manual {
+            conn.execute(
+                "ALTER TABLE notes ADD COLUMN title_manual INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        Ok(())
     }
 
     fn ensure_note(conn: &Connection, note_id: &str) -> NoteResult<()> {
@@ -194,10 +218,17 @@ impl NoteCore {
         let page_index: i64 = conn.query_row(
             "SELECT page_index FROM pages WHERE id=?1", params![page_id], |r| r.get(0))?;
         if page_index == 0 {
-            if let Some(first) = text.lines().find(|l| !l.trim().is_empty()) {
-                let title: String = first.trim().chars().take(120).collect();
-                conn.execute(
-                    "UPDATE notes SET title=?1 WHERE id=?2", params![title, note_id])?;
+            let manual: i64 = conn.query_row(
+                "SELECT title_manual FROM notes WHERE id=?1",
+                params![note_id],
+                |r| r.get(0),
+            )?;
+            if manual == 0 {
+                if let Some(first) = text.lines().find(|l| !l.trim().is_empty()) {
+                    let title: String = first.trim().chars().take(120).collect();
+                    conn.execute(
+                        "UPDATE notes SET title=?1 WHERE id=?2", params![title, note_id])?;
+                }
             }
         }
         conn.execute(
@@ -234,6 +265,7 @@ impl NoteCore {
         }
         let conn = Connection::open(&db_path)?;
         conn.execute_batch(SCHEMA)?;
+        Self::migrate(&conn)?;
         Ok(Arc::new(Self {
             db: Mutex::new(conn),
             media_dir,
@@ -250,10 +282,12 @@ impl NoteCore {
         let conn = self.lock()?;
         let id = new_id();
         let now = now_ms();
+        let trimmed = title.trim();
+        let manual = if trimmed.is_empty() { 0 } else { 1 };
         conn.execute(
-            "INSERT INTO notes(id, folder_id, title, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?4)",
-            params![id, folder_id, title.trim(), now],
+            "INSERT INTO notes(id, folder_id, title, title_manual, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+            params![id, folder_id, trimmed, manual, now],
         )?;
         let page_id = new_id();
         conn.execute(
@@ -572,6 +606,22 @@ impl NoteCore {
         Ok(())
     }
 
+    /// Set a custom title. A non-empty title is protected from being
+    /// overwritten by the auto-title (first line of page 0); an empty title
+    /// clears the manual flag so auto-titling resumes.
+    pub fn set_title(&self, note_id: String, title: String) -> NoteResult<()> {
+        let conn = self.lock()?;
+        Self::ensure_note(&conn, &note_id)?;
+        let trimmed = title.trim();
+        let manual = if trimmed.is_empty() { 0 } else { 1 };
+        conn.execute(
+            "UPDATE notes SET title=?1, title_manual=?2, updated_at=?3 WHERE id=?4",
+            params![trimmed, manual, now_ms(), note_id],
+        )?;
+        Self::rebuild_fts(&conn, &note_id)?;
+        Ok(())
+    }
+
     pub fn set_starred(&self, note_id: String, starred: bool) -> NoteResult<()> {
         let conn = self.lock()?;
         conn.execute(
@@ -610,6 +660,77 @@ impl NoteCore {
             params![now_ms(), note_id],
         )?;
         conn.execute("DELETE FROM notes_fts WHERE note_id=?1", params![note_id])?;
+        Ok(())
+    }
+
+    /// Notes in the trash (soft-deleted), newest first.
+    pub fn list_trash(&self) -> NoteResult<Vec<NoteSummary>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT notes.id, notes.title, notes.folder_id, notes.is_starred, \
+                    notes.page_count, notes.created_at, notes.updated_at, \
+                    (SELECT p.id FROM pages p WHERE p.note_id=notes.id ORDER BY p.page_index LIMIT 1), \
+                    (SELECT substr(p.body_text, 1, 240) FROM pages p WHERE p.note_id=notes.id ORDER BY p.page_index LIMIT 1) \
+             FROM notes WHERE notes.is_deleted=1 \
+             ORDER BY notes.updated_at DESC, notes.id DESC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(NoteSummary {
+                    id: r.get(0)?,
+                    title: r.get(1)?,
+                    folder_id: r.get(2)?,
+                    is_starred: r.get::<_, i64>(3)? != 0,
+                    page_count: r.get(4)?,
+                    created_at: r.get(5)?,
+                    updated_at: r.get(6)?,
+                    thumb_page_id: r.get(7)?,
+                    preview_text: r.get::<_, Option<String>>(8)?.unwrap_or_default(),
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Restore a note from the trash and re-index it for search.
+    pub fn restore_note(&self, note_id: String) -> NoteResult<()> {
+        let conn = self.lock()?;
+        let changed = conn.execute(
+            "UPDATE notes SET is_deleted=0, updated_at=?1 WHERE id=?2 AND is_deleted=1",
+            params![now_ms(), note_id],
+        )?;
+        if changed == 0 {
+            return Err(NoteError::NotFound { msg: format!("trash note {note_id}") });
+        }
+        Self::rebuild_fts(&conn, &note_id)?;
+        Ok(())
+    }
+
+    /// Permanently delete a note, its rows and its media files.
+    pub fn purge_note(&self, note_id: String) -> NoteResult<()> {
+        let files: Vec<String> = {
+            let conn = self.lock()?;
+            let mut stmt = conn.prepare(
+                "SELECT rel_path FROM attachments WHERE note_id=?1")?;
+            let rows = stmt
+                .query_map(params![note_id], |r| r.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            conn.execute("DELETE FROM notes_fts WHERE note_id=?1", params![note_id])?;
+            conn.execute("DELETE FROM notes WHERE id=?1", params![note_id])?;
+            rows
+        };
+        for rel in files {
+            let path = self.media_dir.join(&rel);
+            if path.is_file() {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+        if let Ok(mut stacks) = self.undo_stack.lock() {
+            stacks.remove(&note_id);
+        }
+        if let Ok(mut stacks) = self.redo_stack.lock() {
+            stacks.remove(&note_id);
+        }
         Ok(())
     }
 
@@ -1079,7 +1200,8 @@ mod tests {
     #[test]
     fn crud_search_undo_and_package_roundtrip() {
         let (core, dir) = temp_core();
-        let note_id = core.create_note(None, "momo".into()).unwrap();
+        // Empty initial title: the first non-empty line of page 0 auto-titles it.
+        let note_id = core.create_note(None, "".into()).unwrap();
 
         let detail = core.get_note(note_id.clone()).unwrap();
         assert_eq!(detail.pages.len(), 1);
@@ -1135,6 +1257,58 @@ mod tests {
             assert!(doc.contains("hello world"), "docx body missing text: {doc}");
             assert!(archive.by_name("[Content_Types].xml").is_ok());
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn manual_title_survives_edits_and_trash_restores() {
+        let (core, dir) = temp_core();
+        let note_id = core.create_note(None, "".into()).unwrap();
+        let page_id = core.get_note(note_id.clone()).unwrap().pages[0].id.clone();
+        core.save_page_text(note_id.clone(), page_id.clone(), "dong dau".into())
+            .unwrap();
+        assert_eq!(core.get_note(note_id.clone()).unwrap().title, "dong dau");
+
+        // Manual rename is protected from auto-title.
+        core.set_title(note_id.clone(), "  Tên tôi đặt  ".into()).unwrap();
+        assert_eq!(core.get_note(note_id.clone()).unwrap().title, "Tên tôi đặt");
+        core.save_page_text(note_id.clone(), page_id.clone(), "dong khac".into())
+            .unwrap();
+        assert_eq!(core.get_note(note_id.clone()).unwrap().title, "Tên tôi đặt");
+        let found = core.search_notes("Tên tôi".into(), 10, 0).unwrap();
+        assert_eq!(found.len(), 1);
+
+        // Clearing the title re-enables auto-titling.
+        core.set_title(note_id.clone(), "   ".into()).unwrap();
+        core.save_page_text(note_id.clone(), page_id.clone(), "tu dong lai".into())
+            .unwrap();
+        assert_eq!(core.get_note(note_id.clone()).unwrap().title, "tu dong lai");
+
+        // Trash: soft delete -> list_trash -> restore -> gone from trash.
+        core.set_title(note_id.clone(), "Ghi chu rac".into()).unwrap();
+        core.soft_delete(note_id.clone()).unwrap();
+        assert_eq!(core.list_notes(None, None, None, SortField::UpdatedAt,
+            SortDirection::Desc, None, None, 10).unwrap().total, 0);
+        let trash = core.list_trash().unwrap();
+        assert_eq!(trash.len(), 1);
+        assert_eq!(trash[0].title, "Ghi chu rac");
+        core.restore_note(note_id.clone()).unwrap();
+        assert!(core.list_trash().unwrap().is_empty());
+        assert_eq!(core.count_notes(None).unwrap(), 1);
+        assert_eq!(core.search_notes("Ghi chu".into(), 10, 0).unwrap().len(), 1);
+
+        // Permanent purge removes the note and its attachment file.
+        let media = dir.join("media");
+        let file_name = "purge-me.bin";
+        std::fs::write(media.join(file_name), b"abc").unwrap();
+        core.add_attachment(note_id.clone(), Some(page_id.clone()), "PDF".into(),
+            file_name.into(), "application/pdf".into(), 3, 0, 0, None).unwrap();
+        core.soft_delete(note_id.clone()).unwrap();
+        core.purge_note(note_id.clone()).unwrap();
+        assert!(core.list_trash().unwrap().is_empty());
+        assert!(!media.join(file_name).exists());
+        assert!(core.get_note(note_id).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

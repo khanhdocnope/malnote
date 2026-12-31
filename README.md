@@ -22,8 +22,29 @@ android/
     ui/ListScreen.kt       # màn "Thư mục": header, toolbar, sắp xếp, FAB, phân trang con trỏ
     ui/EditorScreen.kt     # màn soạn thảo đa trang, autosave debounce, nét vẽ, đính kèm
     ui/Menus.kt            # menu "..." và menu đính kèm đúng bố cục ảnh mẫu
+doc/                       # tài liệu kiến trúc, phân tích lỗi UX, kiểm thử & giới hạn
 scripts/                   # (CI tự build .so + sinh binding khi chạy workflow)
 ```
+
+Tài liệu chi tiết: [`doc/01-kien-truc.md`](doc/01-kien-truc.md),
+[`doc/02-sua-loi-ux.md`](doc/02-sua-loi-ux.md),
+[`doc/03-kiem-thu-va-gioi-han.md`](doc/03-kiem-thu-va-gioi-han.md).
+
+## Điểm chính về trải nghiệm
+
+- **Phông chữ dễ đọc:** mặc định nét đều (Roboto hệ thống), chọn thêm Có chân /
+  Đơn cách trong hộp thoại **Định dạng** (cùng cỡ chữ 13–24, in đậm). Cả ba
+  phông đều là font hệ thống hỗ trợ tiếng Việt đầy đủ; đã bỏ hoàn toàn chữ viết
+  tay cursive.
+- **Bàn phím & cuộn:** edge-to-edge + `safeDrawing` insets + `adjustResize`;
+  thanh công cụ dưới luôn nằm ngay trên bàn phím; con trỏ tự được cuộn vào vùng
+  nhìn thấy khi gõ gần đáy trang.
+- **Đa trang tự động:** trang logic 18 dòng; gõ Enter quá ngưỡng hoặc dán văn
+  bản dài sẽ tự chuyển phần tràn sang trang 2, 3… (chỉ báo `2/2`), không còn kẹt
+  ở trang 1.
+- **Đổi tên ghi chú:** chạm tiêu đề hoặc menu `...` → *Đổi tên ghi chú*; tên
+  thủ công không bị dòng đầu trang 0 ghi đè.
+- **Thùng rác:** xóa mềm có thể khôi phục hoặc xóa vĩnh viễn (có xác nhận).
 
 - Media lưu file trong `filesDir/media/`, DB chỉ giữ tên file — không đưa dữ
   liệu lớn qua FFI, không nạp ảnh gốc vào heap khi xem danh sách.
@@ -33,6 +54,9 @@ scripts/                   # (CI tự build .so + sinh binding khi chạy workfl
 - Xuất file từ menu "Lưu dưới dạng file" (4 định dạng): `.mnote` (đầy đủ),
   `.pdf` (Android PdfDocument, vẽ từng trang), `.docx` (Word, Rust core sinh
   ZIP/XML), `.txt` (thuần văn bản). Nút chia sẻ gửi bản `.txt`.
+- Đính kèm (ảnh, PDF, âm thanh) chạm để mở bằng ứng dụng ngoài qua FileProvider.
+- Giới hạn đã biết (nét vẽ chưa render vào PDF/Word, định dạng chưa lưu theo
+  ghi chú, thư mục/tag nâng cao) ghi rõ trong `doc/03-kiem-thu-va-gioi-han.md`.
 
 ## Quyền hệ thống
 
