@@ -88,6 +88,7 @@ import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import com.mnote.app.data.NoteRepository
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -243,6 +244,9 @@ fun EditorScreen(
     var currentStroke by remember { mutableStateOf<List<Offset>>(emptyList()) }
     var layoutResult by remember { mutableStateOf<TextLayoutResult?>(null) }
     var viewportHeightPx by remember { mutableIntStateOf(0) }
+    var contentWidthPx by remember { mutableStateOf(0f) }
+    var pendingSplitJob by remember { mutableStateOf<Job?>(null) }
+    var normalized by remember(noteId) { mutableStateOf(false) }
 
     var allTags by remember { mutableStateOf<List<TagDto>>(emptyList()) }
     var pendingCameraFile by remember { mutableStateOf<File?>(null) }
@@ -287,15 +291,12 @@ fun EditorScreen(
     fun finishAndBack() {
         if (leaving) return
         leaving = true
-        val pid = loadedPageId
-        val text = field.text
-        if (pid == null || text == savedText) {
-            onBack()
-            return
-        }
         scope.launch {
             try {
-                repo.savePageText(noteId, pid, text)
+                // Wait for any in-flight automatic page split to finish creating
+                // real page ids, then flush the active page's latest keystrokes.
+                pendingSplitJob?.join()
+                flushCurrentPage()
             } catch (e: Exception) {
                 error = e.message ?: "Lưu thất bại"
             }
@@ -309,6 +310,7 @@ fun EditorScreen(
         switching = true
         scope.launch {
             try {
+                pendingSplitJob?.join()
                 flushCurrentPage()
                 val refreshed = repo.getNote(noteId)
                 detail = refreshed
@@ -323,6 +325,7 @@ fun EditorScreen(
     fun addNewPage() {
         scope.launch {
             try {
+                pendingSplitJob?.join()
                 flushCurrentPage()
                 val created = repo.addPage(noteId)
                 val refreshed = repo.getNote(noteId)
@@ -331,6 +334,185 @@ fun EditorScreen(
                 applyPage(refreshed.pages, if (idx >= 0) idx else refreshed.pages.lastIndex)
             } catch (e: Exception) {
                 error = e.message ?: "Thêm trang thất bại"
+            }
+        }
+    }
+
+    /**
+     * Apply a text edit (from the keyboard or a toolbar button). If the text
+     * overflows PAGE_LINES, split at the first overflowing line and move the
+     * tail to the top of the next page, creating pages as needed. Cursor follows
+     * the text so typing continues seamlessly on the next page.
+     */
+    fun applyTextChange(newValue: TextFieldValue) {
+        val note = detail ?: return
+        val activeIndex = pageIndex
+        if (activeIndex !in note.pages.indices) {
+            field = newValue
+            return
+        }
+        val text = newValue.text
+        val widthPx = contentWidthPx
+        if (widthPx <= 1f) {
+            field = newValue
+            return
+        }
+        val maxWidthPx = widthPx.toInt().coerceAtLeast(1)
+        val fontSizePx = with(density) { fontSize.sp.toPx() }
+        val minCharsPerLine = (widthPx / (fontSizePx * 1.35f)).toInt().coerceAtLeast(1)
+        // Only skip measuring for a trivially short single line. Anything with
+        // line breaks or more text must be measured: pressing Enter on a short
+        // page is exactly how line 19 (page 2) gets created.
+        if ('\n' !in text && '\t' !in text && text.length <= minCharsPerLine * 2) {
+            field = newValue
+            return
+        }
+        val layout = textMeasurer.measure(
+            text = AnnotatedString(text),
+            style = editorStyle,
+            constraints = Constraints(maxWidth = maxWidthPx),
+        )
+        if (layout.lineCount <= PAGE_LINES) {
+            field = newValue
+            return
+        }
+
+        // Overflow: split the active page at the start of line PAGE_LINES+1
+        // and cascade the tail into following pages (creating new pages for
+        // pasted text that spans several pages).
+        val pageTexts = note.pages.map { it.bodyText }.toMutableList()
+        pageTexts[activeIndex] = text
+        var cursorPage = activeIndex
+        var cursorOffset = newValue.selection.end.coerceIn(0, text.length)
+        var idx = activeIndex
+        var guard = 0
+        while (idx < pageTexts.size && guard < 300) {
+            guard++
+            val t = pageTexts[idx]
+            val lay = if (idx == activeIndex) layout else textMeasurer.measure(
+                text = AnnotatedString(t),
+                style = editorStyle,
+                constraints = Constraints(maxWidth = maxWidthPx),
+            )
+            if (lay.lineCount <= PAGE_LINES) {
+                idx++
+                continue
+            }
+            val splitOff = lay.getLineStart(PAGE_LINES)
+            if (splitOff <= 0) {
+                idx++
+                continue
+            }
+            val head = t.substring(0, splitOff)
+            val tail = t.substring(splitOff)
+            pageTexts[idx] = head
+            if (idx + 1 < pageTexts.size) {
+                pageTexts[idx + 1] = tail + pageTexts[idx + 1]
+            } else {
+                pageTexts.add(tail)
+            }
+            if (cursorPage == idx && cursorOffset >= splitOff) {
+                cursorPage = idx + 1
+                cursorOffset -= splitOff
+            }
+            idx++
+        }
+
+        val existingCount = note.pages.size
+        val now = System.currentTimeMillis()
+        val optimisticPages = pageTexts.mapIndexed { i, t ->
+            if (i < existingCount) {
+                note.pages[i].copy(bodyText = t)
+            } else {
+                PageDto(
+                    id = "pending-$i",
+                    noteId = noteId,
+                    pageIndex = i.toLong(),
+                    bodyText = t,
+                    strokesJson = null,
+                    updatedAt = now,
+                )
+            }
+        }
+        detail = note.copy(
+            pages = optimisticPages,
+            pageCount = optimisticPages.size.toLong(),
+        )
+        val targetText = pageTexts.getOrElse(cursorPage) { "" }
+        pageIndex = cursorPage
+        loadedPageId = if (cursorPage < existingCount) note.pages[cursorPage].id else null
+        savedText = targetText
+        field = TextFieldValue(
+            targetText,
+            TextRange(cursorOffset.coerceIn(0, targetText.length)),
+        )
+        strokes = if (cursorPage < existingCount) {
+            strokesFromJson(note.pages[cursorPage].strokesJson)
+        } else {
+            emptyList()
+        }
+        layoutResult = null
+
+        pendingSplitJob = scope.launch {
+            try {
+                for (i in 0 until minOf(existingCount, pageTexts.size)) {
+                    val old = note.pages[i]
+                    if (!old.id.startsWith("pending-") && old.bodyText != pageTexts[i]) {
+                        repo.savePageText(noteId, old.id, pageTexts[i])
+                    }
+                }
+                for (i in existingCount until pageTexts.size) {
+                    val created = repo.addPage(noteId)
+                    if (pageTexts[i].isNotEmpty()) {
+                        repo.savePageText(noteId, created.id, pageTexts[i])
+                    }
+                }
+                val refreshed = repo.getNote(noteId)
+                detail = refreshed
+                if (pageIndex == cursorPage) {
+                    val targetPage = refreshed.pages.getOrNull(cursorPage)
+                    if (targetPage != null) {
+                        loadedPageId = targetPage.id
+                        if (field.text == targetText) {
+                            savedText = targetText
+                            strokes = strokesFromJson(targetPage.strokesJson)
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                error = e.message ?: "Lưu trang thất bại"
+            }
+        }
+    }
+
+    /**
+     * Notes created before automatic paging could hold more than PAGE_LINES
+     * on a single page. On first open, find the first overflowing page and run
+     * it through the normal split path so no text stays hidden below the page.
+     */
+    fun normalizeOverflowPages() {
+        val note = detail ?: return
+        val widthPx = contentWidthPx
+        if (widthPx <= 1f) return
+        val maxWidthPx = widthPx.toInt().coerceAtLeast(1)
+        for (i in note.pages.indices) {
+            val text = note.pages[i].bodyText
+            if (text.isEmpty()) continue
+            val layout = textMeasurer.measure(
+                text = AnnotatedString(text),
+                style = editorStyle,
+                constraints = Constraints(maxWidth = maxWidthPx),
+            )
+            if (layout.lineCount > PAGE_LINES) {
+                pageIndex = i
+                field = TextFieldValue(text, TextRange(0))
+                savedText = text
+                loadedPageId = note.pages[i].id
+                strokes = strokesFromJson(note.pages[i].strokesJson)
+                currentStroke = emptyList()
+                layoutResult = null
+                applyTextChange(field)
+                return
             }
         }
     }
@@ -568,6 +750,14 @@ fun EditorScreen(
         if (error != null) { delay(5000); error = null }
     }
 
+    // One-time migration of legacy pages that hold more than PAGE_LINES.
+    LaunchedEffect(contentWidthPx, detail?.id) {
+        if (normalized) return@LaunchedEffect
+        if (detail == null || loadedPageId == null || contentWidthPx <= 1f) return@LaunchedEffect
+        normalized = true
+        normalizeOverflowPages()
+    }
+
     // Keep the cursor (the line being typed) visible above the keyboard:
     // when the cursor line would fall below or above the visible viewport,
     // scroll just enough to bring it back, with a 20dp comfort margin.
@@ -588,8 +778,8 @@ fun EditorScreen(
             else -> null
         }
         if (target != null) {
-            val clamped = target.toInt().coerceIn(0, scrollState.maxValue)
-            if (clamped != scrollState.value) scrollState.animateScrollTo(clamped)
+            val destination = target.toInt().coerceAtLeast(0)
+            if (destination != scrollState.value) scrollState.animateScrollTo(destination)
         }
     }
 
@@ -665,160 +855,21 @@ fun EditorScreen(
                         Modifier
                             .fillMaxWidth()
                             .weight(1f)
-                            .onSizeChanged { viewportHeightPx = it.height }
+                            .onSizeChanged { size ->
+                                viewportHeightPx = size.height
+                                // Page content width = viewport width minus the
+                                // 20dp horizontal padding on both sides.
+                                contentWidthPx = (
+                                    size.width - with(density) { 40.dp.toPx() }
+                                ).coerceAtLeast(1f)
+                            }
                     ) {
                         val horizontalPad = 20.dp
                         val verticalPad = 14.dp
-                        val contentWidthPx = with(density) {
-                            (maxWidth - horizontalPad * 2f).coerceAtLeast(1.dp).toPx()
-                        }
-                        val fontSizePx = with(density) { fontSize.sp.toPx() }
                         val lineHeightPx = with(density) { lineHeightSp.sp.toPx() }
                         val verticalPadPx = with(density) { verticalPad.toPx() }
                         val pageHeight = with(density) { (lineHeightSp * PAGE_LINES).sp.toDp() } +
                             verticalPad * 2f
-                        val maxWidthPx = contentWidthPx.toInt().coerceAtLeast(1)
-
-                        fun applyTextChange(newValue: TextFieldValue) {
-                            val note = detail ?: return
-                            val activeIndex = pageIndex
-                            if (activeIndex !in note.pages.indices) {
-                                field = newValue
-                                return
-                            }
-                            val text = newValue.text
-                            // Fast path: even if every char were 1.35em wide, the
-                            // text could not exceed PAGE_LINES lines -> no measuring.
-                            val minCharsPerLine =
-                                (contentWidthPx / (fontSizePx * 1.35f)).toInt().coerceAtLeast(1)
-                            if (text.isEmpty() ||
-                                ('\t' !in text && text.length <= minCharsPerLine * PAGE_LINES)
-                            ) {
-                                field = newValue
-                                return
-                            }
-                            val layout = textMeasurer.measure(
-                                text = AnnotatedString(text),
-                                style = editorStyle,
-                                constraints = Constraints(maxWidth = maxWidthPx),
-                            )
-                            if (layout.lineCount <= PAGE_LINES) {
-                                field = newValue
-                                return
-                            }
-
-                            // Overflow: split the active page at the start of line
-                            // PAGE_LINES+1 and cascade the tail into following pages.
-                            val pageTexts = note.pages.map { it.bodyText }.toMutableList()
-                            pageTexts[activeIndex] = text
-                            var cursorPage = activeIndex
-                            var cursorOffset = newValue.selection.end.coerceIn(0, text.length)
-                            var idx = activeIndex
-                            var guard = 0
-                            while (idx < pageTexts.size && guard < 300) {
-                                guard++
-                                val t = pageTexts[idx]
-                                val lay = if (idx == activeIndex) layout else textMeasurer.measure(
-                                    text = AnnotatedString(t),
-                                    style = editorStyle,
-                                    constraints = Constraints(maxWidth = maxWidthPx),
-                                )
-                                if (lay.lineCount <= PAGE_LINES) {
-                                    idx++
-                                    continue
-                                }
-                                val splitOff = lay.getLineStart(PAGE_LINES)
-                                if (splitOff <= 0) {
-                                    idx++
-                                    continue
-                                }
-                                val head = t.substring(0, splitOff)
-                                val tail = t.substring(splitOff)
-                                pageTexts[idx] = head
-                                if (idx + 1 < pageTexts.size) {
-                                    pageTexts[idx + 1] = tail + pageTexts[idx + 1]
-                                } else {
-                                    pageTexts.add(tail)
-                                }
-                                if (cursorPage == idx && cursorOffset >= splitOff) {
-                                    cursorPage = idx + 1
-                                    cursorOffset -= splitOff
-                                }
-                                idx++
-                            }
-
-                            val existingCount = note.pages.size
-                            val now = System.currentTimeMillis()
-                            val optimisticPages = pageTexts.mapIndexed { i, t ->
-                                if (i < existingCount) {
-                                    note.pages[i].copy(bodyText = t)
-                                } else {
-                                    PageDto(
-                                        id = "pending-$i",
-                                        noteId = noteId,
-                                        pageIndex = i.toLong(),
-                                        bodyText = t,
-                                        strokesJson = null,
-                                        updatedAt = now,
-                                    )
-                                }
-                            }
-                            detail = note.copy(
-                                pages = optimisticPages,
-                                pageCount = optimisticPages.size.toLong(),
-                            )
-                            val targetText = pageTexts.getOrElse(cursorPage) { "" }
-                            pageIndex = cursorPage
-                            loadedPageId = if (cursorPage < existingCount) {
-                                note.pages[cursorPage].id
-                            } else {
-                                null
-                            }
-                            savedText = targetText
-                            field = TextFieldValue(
-                                targetText,
-                                TextRange(cursorOffset.coerceIn(0, targetText.length)),
-                            )
-                            strokes = if (cursorPage < existingCount) {
-                                strokesFromJson(note.pages[cursorPage].strokesJson)
-                            } else {
-                                emptyList()
-                            }
-                            layoutResult = null
-
-                            scope.launch {
-                                try {
-                                    for (i in 0 until minOf(existingCount, pageTexts.size)) {
-                                        val old = note.pages[i]
-                                        if (!old.id.startsWith("pending-") &&
-                                            old.bodyText != pageTexts[i]
-                                        ) {
-                                            repo.savePageText(noteId, old.id, pageTexts[i])
-                                        }
-                                    }
-                                    for (i in existingCount until pageTexts.size) {
-                                        val created = repo.addPage(noteId)
-                                        if (pageTexts[i].isNotEmpty()) {
-                                            repo.savePageText(noteId, created.id, pageTexts[i])
-                                        }
-                                    }
-                                    val refreshed = repo.getNote(noteId)
-                                    detail = refreshed
-                                    if (pageIndex == cursorPage) {
-                                        val targetPage = refreshed.pages.getOrNull(cursorPage)
-                                        if (targetPage != null) {
-                                            loadedPageId = targetPage.id
-                                            if (field.text == targetText) {
-                                                savedText = targetText
-                                                strokes = strokesFromJson(targetPage.strokesJson)
-                                            }
-                                        }
-                                    }
-                                } catch (e: Exception) {
-                                    error = e.message ?: "Lưu trang thất bại"
-                                }
-                            }
-                        }
 
                         Box(Modifier.fillMaxSize().verticalScroll(scrollState)) {
                             Column(Modifier.fillMaxWidth()) {
@@ -985,7 +1036,7 @@ fun EditorScreen(
                             ToolButton(MalIcons.Checklist, "Checklist", false) {
                                 drawMode = false
                                 readingMode = false
-                                field = insertChecklist(field)
+                                applyTextChange(insertChecklist(field))
                             }
                             ToolButton(MalIcons.Align, "Căn lề", false) {
                                 alignIdx = (alignIdx + 1) % ALIGNS.size
@@ -994,7 +1045,7 @@ fun EditorScreen(
                             ToolButton(MalIcons.TextBox, "Hộp văn bản", false) {
                                 drawMode = false
                                 readingMode = false
-                                field = insertNewLine(field)
+                                applyTextChange(insertNewLine(field))
                             }
                             TextButton(
                                 onClick = { showFormat = true },
@@ -1137,7 +1188,7 @@ fun EditorScreen(
                 showAttach = false
                 drawMode = false
                 readingMode = false
-                field = insertNewLine(field)
+                applyTextChange(insertNewLine(field))
             },
         )
     }
