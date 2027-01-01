@@ -7,7 +7,7 @@
 pub mod models;
 pub use models::*;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -54,6 +54,10 @@ CREATE TABLE IF NOT EXISTS notes (
     is_deleted  INTEGER NOT NULL DEFAULT 0,
     page_count  INTEGER NOT NULL DEFAULT 0,
     template    TEXT NOT NULL DEFAULT 'blank',
+    font_size   INTEGER NOT NULL DEFAULT 17,
+    font_family TEXT NOT NULL DEFAULT 'sans',
+    text_align  TEXT NOT NULL DEFAULT 'start',
+    is_bold     INTEGER NOT NULL DEFAULT 0,
     created_at  INTEGER NOT NULL,
     updated_at  INTEGER NOT NULL
 );
@@ -122,23 +126,25 @@ impl NoteCore {
 
     /// Add columns introduced after the first release to existing databases.
     fn migrate(conn: &Connection) -> NoteResult<()> {
-        let mut has_title_manual = false;
+        let mut existing: HashSet<String> = HashSet::new();
         {
             let mut stmt = conn.prepare("PRAGMA table_info(notes)")?;
             let mut rows = stmt.query([])?;
             while let Some(row) = rows.next()? {
-                let name: String = row.get(1)?;
-                if name == "title_manual" {
-                    has_title_manual = true;
-                    break;
-                }
+                existing.insert(row.get(1)?);
             }
         }
-        if !has_title_manual {
-            conn.execute(
-                "ALTER TABLE notes ADD COLUMN title_manual INTEGER NOT NULL DEFAULT 0",
-                [],
-            )?;
+        let additions = [
+            ("title_manual", "ALTER TABLE notes ADD COLUMN title_manual INTEGER NOT NULL DEFAULT 0"),
+            ("font_size", "ALTER TABLE notes ADD COLUMN font_size INTEGER NOT NULL DEFAULT 17"),
+            ("font_family", "ALTER TABLE notes ADD COLUMN font_family TEXT NOT NULL DEFAULT 'sans'"),
+            ("text_align", "ALTER TABLE notes ADD COLUMN text_align TEXT NOT NULL DEFAULT 'start'"),
+            ("is_bold", "ALTER TABLE notes ADD COLUMN is_bold INTEGER NOT NULL DEFAULT 0"),
+        ];
+        for (col, ddl) in additions {
+            if !existing.contains(col) {
+                conn.execute(ddl, [])?;
+            }
         }
         Ok(())
     }
@@ -181,11 +187,11 @@ impl NoteCore {
         Ok(())
     }
 
-    fn page_by_id(conn: &Connection, page_id: &str) -> NoteResult<PageDto> {
+    fn page_by_id(conn: &Connection, note_id: &str, page_id: &str) -> NoteResult<PageDto> {
         conn.query_row(
             "SELECT id, note_id, page_index, body_text, strokes_json, updated_at \
-             FROM pages WHERE id=?1",
-            params![page_id],
+             FROM pages WHERE id=?1 AND note_id=?2",
+            params![page_id, note_id],
             |r| Ok(PageDto {
                 id: r.get(0)?,
                 note_id: r.get(1)?,
@@ -224,17 +230,43 @@ impl NoteCore {
                 |r| r.get(0),
             )?;
             if manual == 0 {
-                if let Some(first) = text.lines().find(|l| !l.trim().is_empty()) {
-                    let title: String = first.trim().chars().take(120).collect();
-                    conn.execute(
-                        "UPDATE notes SET title=?1 WHERE id=?2", params![title, note_id])?;
-                }
+                // Follow the first non-empty line; clear the title when the
+                // page becomes empty so stale auto-titles do not linger.
+                let title: String = text
+                    .lines()
+                    .find(|l| !l.trim().is_empty())
+                    .map(|l| l.trim().chars().take(120).collect())
+                    .unwrap_or_default();
+                conn.execute(
+                    "UPDATE notes SET title=?1 WHERE id=?2", params![title, note_id])?;
             }
         }
         conn.execute(
             "UPDATE notes SET updated_at=?1 WHERE id=?2", params![now, note_id])?;
         Self::rebuild_fts(conn, note_id)?;
-        Self::page_by_id(conn, page_id)
+        Self::page_by_id(conn, note_id, page_id)
+    }
+
+    fn auto_title_for(conn: &Connection, note_id: &str) -> NoteResult<String> {
+        let body: String = conn.query_row(
+            "SELECT COALESCE((SELECT body_text FROM pages WHERE note_id=?1 AND page_index=0), '')",
+            params![note_id],
+            |r| r.get(0),
+        )?;
+        Ok(body
+            .lines()
+            .find(|l| !l.trim().is_empty())
+            .map(|l| l.trim().chars().take(120).collect())
+            .unwrap_or_default())
+    }
+
+    fn first_page_id(conn: &Connection, note_id: &str) -> Option<String> {
+        conn.query_row(
+            "SELECT id FROM pages WHERE note_id=?1 ORDER BY page_index LIMIT 1",
+            params![note_id],
+            |r| r.get::<_, String>(0),
+        )
+        .ok()
     }
 
     fn sanitize_fts_query(query: &str) -> String {
@@ -242,7 +274,8 @@ impl NoteCore {
             .split_whitespace()
             .map(|t| t.trim_matches(|c: char| !c.is_alphanumeric() && c != '_'))
             .filter(|t| !t.is_empty())
-            .map(|t| format!("\"{t}\"*"))
+            // Doubling " keeps user text inside an FTS5 quoted phrase valid.
+            .map(|t| format!("\"{}\"*", t.replace('"', "\"\"")))
             .collect::<Vec<_>>()
             .join(" AND ")
     }
@@ -335,11 +368,18 @@ impl NoteCore {
                 values.push(Value::Text(fid.clone()));
             }
             if let Some(q) = query.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                conds.push(
-                    "notes.id IN (SELECT note_id FROM notes_fts WHERE notes_fts MATCH ?)"
-                        .to_string(),
-                );
-                values.push(Value::Text(Self::sanitize_fts_query(q)));
+                let expr = Self::sanitize_fts_query(q);
+                if expr.is_empty() {
+                    // Query had no searchable tokens (only punctuation): match nothing
+                    // instead of passing an empty MATCH expression to FTS5.
+                    conds.push("0".to_string());
+                } else {
+                    conds.push(
+                        "notes.id IN (SELECT note_id FROM notes_fts WHERE notes_fts MATCH ?)"
+                            .to_string(),
+                    );
+                    values.push(Value::Text(expr));
+                }
             }
             if let Some(tid) = &tag_id {
                 conds.push(
@@ -368,8 +408,11 @@ impl NoteCore {
             |r| r.get(0),
         )?;
 
+        let page_limit = limit.clamp(1, 1000);
         let (where_sql, mut values) = build(true);
-        values.push(Value::Integer(limit.max(1)));
+        // Fetch one extra row to know whether another page exists without
+        // relying on the total count (which ignores the cursor).
+        values.push(Value::Integer(page_limit + 1));
         let sql = format!(
             "SELECT notes.id, notes.title, notes.folder_id, notes.is_starred, \
                     notes.page_count, notes.created_at, notes.updated_at, \
@@ -379,7 +422,7 @@ impl NoteCore {
              ORDER BY {sort_col} {dir_sql}, notes.id {dir_sql} LIMIT ?"
         );
         let mut stmt = conn.prepare(&sql)?;
-        let items: Vec<NoteSummary> = stmt
+        let mut items: Vec<NoteSummary> = stmt
             .query_map(params_from_iter(values), |r| {
                 Ok(NoteSummary {
                     id: r.get(0)?,
@@ -394,7 +437,10 @@ impl NoteCore {
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
-        let has_more = (items.len() as i64) < total;
+        let has_more = items.len() as i64 > page_limit;
+        if has_more {
+            items.truncate(page_limit as usize);
+        }
         Ok(ListResult { items, total, has_more })
     }
 
@@ -414,7 +460,8 @@ impl NoteCore {
         let conn = self.lock()?;
         Self::ensure_note(&conn, &note_id)?;
         let mut detail: NoteDetail = conn.query_row(
-            "SELECT id, title, folder_id, is_starred, template, page_count, created_at, updated_at \
+            "SELECT id, title, folder_id, is_starred, template, font_size, font_family, \
+                    text_align, is_bold, page_count, created_at, updated_at \
              FROM notes WHERE id=?1",
             params![note_id],
             |r| Ok(NoteDetail {
@@ -423,9 +470,13 @@ impl NoteCore {
                 folder_id: r.get(2)?,
                 is_starred: r.get::<_, i64>(3)? != 0,
                 template: r.get(4)?,
-                page_count: r.get(5)?,
-                created_at: r.get(6)?,
-                updated_at: r.get(7)?,
+                font_size: r.get(5)?,
+                font_family: r.get(6)?,
+                text_align: r.get(7)?,
+                is_bold: r.get::<_, i64>(8)? != 0,
+                page_count: r.get(9)?,
+                created_at: r.get(10)?,
+                updated_at: r.get(11)?,
                 pages: Vec::new(),
                 attachments: Vec::new(),
                 tags: Vec::new(),
@@ -489,7 +540,7 @@ impl NoteCore {
         let current = {
             let conn = self.lock()?;
             Self::ensure_note(&conn, &note_id)?;
-            Self::page_by_id(&conn, &page_id)?
+            Self::page_by_id(&conn, &note_id, &page_id)?
         };
         if current.body_text == text {
             return Ok(current);
@@ -517,6 +568,7 @@ impl NoteCore {
     ) -> NoteResult<PageDto> {
         let conn = self.lock()?;
         Self::ensure_note(&conn, &note_id)?;
+        Self::page_by_id(&conn, &note_id, &page_id)?;
         let now = now_ms();
         conn.execute(
             "UPDATE pages SET strokes_json=?1, updated_at=?2 WHERE id=?3 AND note_id=?4",
@@ -526,7 +578,7 @@ impl NoteCore {
             "UPDATE notes SET updated_at=?1 WHERE id=?2",
             params![now, note_id],
         )?;
-        Self::page_by_id(&conn, &page_id)
+        Self::page_by_id(&conn, &note_id, &page_id)
     }
 
     pub fn add_page(&self, note_id: String) -> NoteResult<PageDto> {
@@ -543,14 +595,21 @@ impl NoteCore {
             params![id, note_id, next, now],
         )?;
         Self::refresh_page_count(&conn, &note_id)?;
-        Self::page_by_id(&conn, &id)
+        conn.execute(
+            "UPDATE notes SET updated_at=?1 WHERE id=?2",
+            params![now, note_id],
+        )?;
+        Self::page_by_id(&conn, &note_id, &id)
     }
 
     pub fn delete_page(&self, page_id: String) -> NoteResult<()> {
         let conn = self.lock()?;
-        let note_id: String = conn.query_row(
-            "SELECT note_id FROM pages WHERE id=?1", params![page_id], |r| r.get(0))
-            .map_err(|_| NoteError::NotFound { msg: format!("page {page_id}") })?;
+        let (note_id, old_index): (String, i64) = conn.query_row(
+            "SELECT note_id, page_index FROM pages WHERE id=?1",
+            params![page_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(|_| NoteError::NotFound { msg: format!("page {page_id}") })?;
         let count: i64 = conn.query_row(
             "SELECT COUNT(*) FROM pages WHERE note_id=?1", params![note_id], |r| r.get(0))?;
         if count <= 1 {
@@ -568,8 +627,31 @@ impl NoteCore {
                 params![i as i64, pid],
             )?;
         }
+        // Keep attachments of the deleted page visible: move them to the page
+        // now occupying the same slot (or the last remaining page).
+        if let Some(target) = ids.get((old_index.max(0) as usize).min(ids.len() - 1)) {
+            conn.execute(
+                "UPDATE attachments SET page_id=?1 WHERE page_id=?2",
+                params![target, page_id],
+            )?;
+        }
         Self::refresh_page_count(&conn, &note_id)?;
         Self::rebuild_fts(&conn, &note_id)?;
+        conn.execute(
+            "UPDATE notes SET updated_at=?1 WHERE id=?2",
+            params![now_ms(), note_id],
+        )?;
+        // Undo entries for a removed page would fail when restored later.
+        if let Ok(mut stacks) = self.undo_stack.lock() {
+            if let Some(stack) = stacks.get_mut(&note_id) {
+                stack.retain(|(pid, _)| pid != &page_id);
+            }
+        }
+        if let Ok(mut stacks) = self.redo_stack.lock() {
+            if let Some(stack) = stacks.get_mut(&note_id) {
+                stack.retain(|(pid, _)| pid != &page_id);
+            }
+        }
         Ok(())
     }
 
@@ -614,9 +696,16 @@ impl NoteCore {
         Self::ensure_note(&conn, &note_id)?;
         let trimmed = title.trim();
         let manual = if trimmed.is_empty() { 0 } else { 1 };
+        // Clearing the manual title immediately falls back to the first line
+        // of page 0 instead of leaving an empty title until the next edit.
+        let effective = if manual == 1 {
+            trimmed.to_string()
+        } else {
+            Self::auto_title_for(&conn, &note_id)?
+        };
         conn.execute(
             "UPDATE notes SET title=?1, title_manual=?2, updated_at=?3 WHERE id=?4",
-            params![trimmed, manual, now_ms(), note_id],
+            params![effective, manual, now_ms(), note_id],
         )?;
         Self::rebuild_fts(&conn, &note_id)?;
         Ok(())
@@ -624,6 +713,7 @@ impl NoteCore {
 
     pub fn set_starred(&self, note_id: String, starred: bool) -> NoteResult<()> {
         let conn = self.lock()?;
+        Self::ensure_note(&conn, &note_id)?;
         conn.execute(
             "UPDATE notes SET is_starred=?1, updated_at=?2 WHERE id=?3",
             params![starred as i64, now_ms(), note_id],
@@ -632,10 +722,42 @@ impl NoteCore {
     }
 
     pub fn set_template(&self, note_id: String, template: String) -> NoteResult<()> {
+        if !matches!(template.as_str(), "blank" | "lined" | "grid" | "dotted") {
+            return Err(NoteError::Invalid { msg: format!("unknown template: {template}") });
+        }
         let conn = self.lock()?;
+        Self::ensure_note(&conn, &note_id)?;
         conn.execute(
             "UPDATE notes SET template=?1, updated_at=?2 WHERE id=?3",
             params![template, now_ms(), note_id],
+        )?;
+        Ok(())
+    }
+
+    /// Persist note-level text formatting (font, size, alignment, bold).
+    pub fn set_format(
+        &self,
+        note_id: String,
+        font_size: i64,
+        font_family: String,
+        text_align: String,
+        is_bold: bool,
+    ) -> NoteResult<()> {
+        if !(10..=48).contains(&font_size) {
+            return Err(NoteError::Invalid { msg: "font size out of range".into() });
+        }
+        if !matches!(font_family.as_str(), "sans" | "serif" | "mono") {
+            return Err(NoteError::Invalid { msg: format!("unknown font: {font_family}") });
+        }
+        if !matches!(text_align.as_str(), "start" | "center" | "end") {
+            return Err(NoteError::Invalid { msg: format!("unknown align: {text_align}") });
+        }
+        let conn = self.lock()?;
+        Self::ensure_note(&conn, &note_id)?;
+        conn.execute(
+            "UPDATE notes SET font_size=?1, font_family=?2, text_align=?3, is_bold=?4, \
+             updated_at=?5 WHERE id=?6",
+            params![font_size, font_family, text_align, is_bold as i64, now_ms(), note_id],
         )?;
         Ok(())
     }
@@ -646,6 +768,7 @@ impl NoteCore {
         folder_id: Option<String>,
     ) -> NoteResult<()> {
         let conn = self.lock()?;
+        Self::ensure_note(&conn, &note_id)?;
         conn.execute(
             "UPDATE notes SET folder_id=?1, updated_at=?2 WHERE id=?3",
             params![folder_id, now_ms(), note_id],
@@ -655,6 +778,7 @@ impl NoteCore {
 
     pub fn soft_delete(&self, note_id: String) -> NoteResult<()> {
         let conn = self.lock()?;
+        Self::ensure_note(&conn, &note_id)?;
         conn.execute(
             "UPDATE notes SET is_deleted=1, updated_at=?1 WHERE id=?2",
             params![now_ms(), note_id],
@@ -799,6 +923,10 @@ impl NoteCore {
                 params![note_id, tid],
             )?;
         }
+        conn.execute(
+            "UPDATE notes SET updated_at=?1 WHERE id=?2",
+            params![now_ms(), note_id],
+        )?;
         Ok(())
     }
 
@@ -848,12 +976,29 @@ impl NoteCore {
     ) -> NoteResult<String> {
         let conn = self.lock()?;
         Self::ensure_note(&conn, &note_id)?;
+        // Attachments always belong to a page so the editor can show them:
+        // missing/invalid page ids fall back to the first page.
+        let page_id = match page_id {
+            Some(pid) => {
+                let ok: bool = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pages WHERE id=?1 AND note_id=?2)",
+                    params![pid, note_id],
+                    |r| r.get(0),
+                )?;
+                if ok { Some(pid) } else { Self::first_page_id(&conn, &note_id) }
+            }
+            None => Self::first_page_id(&conn, &note_id),
+        };
         let id = new_id();
         conn.execute(
             "INSERT INTO attachments(id, note_id, page_id, kind, rel_path, mime, \
              size_bytes, width, height, duration_ms) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![id, note_id, page_id, kind, rel_path, mime, size_bytes, width, height, duration_ms],
+        )?;
+        conn.execute(
+            "UPDATE notes SET updated_at=?1 WHERE id=?2",
+            params![now_ms(), note_id],
         )?;
         Ok(id)
     }
@@ -867,7 +1012,7 @@ impl NoteCore {
         };
         let Some((page_id, previous_text)) = entry else { return Ok(None) };
         let conn = self.lock()?;
-        let current = Self::page_by_id(&conn, &page_id)?;
+        let current = Self::page_by_id(&conn, &note_id, &page_id)?;
         if let Ok(mut stacks) = self.redo_stack.lock() {
             stacks.entry(note_id.clone()).or_default()
                 .push((page_id.clone(), current.body_text.clone()));
@@ -884,7 +1029,7 @@ impl NoteCore {
         };
         let Some((page_id, next_text)) = entry else { return Ok(None) };
         let conn = self.lock()?;
-        let current = Self::page_by_id(&conn, &page_id)?;
+        let current = Self::page_by_id(&conn, &note_id, &page_id)?;
         if let Ok(mut stacks) = self.undo_stack.lock() {
             let stack = stacks.entry(note_id.clone()).or_default();
             stack.push((page_id.clone(), current.body_text.clone()));
@@ -907,6 +1052,10 @@ impl NoteCore {
             title: detail.title.clone(),
             is_starred: detail.is_starred,
             template: detail.template.clone(),
+            font_size: detail.font_size,
+            font_family: detail.font_family.clone(),
+            text_align: detail.text_align.clone(),
+            is_bold: detail.is_bold,
             tags: detail.tags.iter().map(|t| t.name.clone()).collect(),
             pages: detail.pages.iter().map(|p| PackagePage {
                 body_text: p.body_text.clone(),
@@ -978,6 +1127,19 @@ impl NoteCore {
 
         let note_id = new_id();
         let now = now_ms();
+        let font_size = if (10..=48).contains(&package.font_size) { package.font_size } else { 17 };
+        let font_family = match package.font_family.as_str() {
+            "serif" | "mono" | "sans" => package.font_family.clone(),
+            _ => "sans".to_string(),
+        };
+        let text_align = match package.text_align.as_str() {
+            "center" | "end" | "start" => package.text_align.clone(),
+            _ => "start".to_string(),
+        };
+        let template = match package.template.as_str() {
+            "lined" | "grid" | "dotted" | "blank" => package.template.clone(),
+            _ => "blank".to_string(),
+        };
         let mut page_ids: Vec<String> = Vec::new();
         // Resolve tags before taking the DB lock (create_tag locks it too).
         let tag_ids: Vec<String> = package
@@ -987,10 +1149,15 @@ impl NoteCore {
             .collect();
         {
             let conn = self.lock()?;
+            // An imported note with a title keeps it as a manual title so
+            // editing page 0 does not overwrite it with the first line.
+            let manual = if package.title.trim().is_empty() { 0 } else { 1 };
             conn.execute(
-                "INSERT INTO notes(id, title, is_starred, template, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
-                params![note_id, package.title, package.is_starred as i64, package.template, now],
+                "INSERT INTO notes(id, title, title_manual, is_starred, template, \
+                 font_size, font_family, text_align, is_bold, created_at, updated_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10)",
+                params![note_id, package.title, manual, package.is_starred as i64, template,
+                        font_size, font_family, text_align, package.is_bold as i64, now],
             )?;
             for (i, page) in package.pages.iter().enumerate() {
                 let pid = new_id();
@@ -998,6 +1165,16 @@ impl NoteCore {
                     "INSERT INTO pages(id, note_id, page_index, body_text, strokes_json, updated_at)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                     params![pid, note_id, i as i64, page.body_text, page.strokes_json, now],
+                )?;
+                page_ids.push(pid);
+            }
+            // A note must always have at least one page to be editable.
+            if page_ids.is_empty() {
+                let pid = new_id();
+                conn.execute(
+                    "INSERT INTO pages(id, note_id, page_index, body_text, updated_at)
+                     VALUES (?1, ?2, 0, '', ?3)",
+                    params![pid, note_id, now],
                 )?;
                 page_ids.push(pid);
             }
@@ -1011,36 +1188,48 @@ impl NoteCore {
         }
 
         for att in &package.attachments {
-            let file_name = Path::new(&att.rel_path)
+            let src_name = Path::new(&att.rel_path)
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| new_id());
-            let entry_name = format!("media/{file_name}");
-            let rel_path = file_name.clone();
-            if let Ok(mut entry) = archive.by_name(&entry_name) {
-                let dest = self.media_dir.join(&rel_path);
-                if let Some(parent) = dest.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                if let Ok(mut out) = std::fs::File::create(&dest) {
-                    let _ = std::io::copy(&mut entry, &mut out);
-                }
+            let entry_name = format!("media/{src_name}");
+            let Ok(mut entry) = archive.by_name(&entry_name) else {
+                continue;
+            };
+            // Give imported media a fresh unique name so importing the same
+            // package twice can never overwrite another note's file.
+            let ext = Path::new(&src_name)
+                .extension()
+                .map(|e| format!(".{}", e.to_string_lossy()))
+                .unwrap_or_default();
+            let rel_path = format!("{}{}", new_id(), ext);
+            let dest = self.media_dir.join(&rel_path);
+            let Ok(mut out) = std::fs::File::create(&dest) else {
+                continue;
+            };
+            if std::io::copy(&mut entry, &mut out).is_err() {
+                let _ = std::fs::remove_file(&dest);
+                continue;
             }
-            let page_id = att.page_index.and_then(|idx| {
-                if idx >= 0 && (idx as usize) < page_ids.len() {
-                    Some(page_ids[idx as usize].clone())
-                } else {
-                    None
-                }
-            });
+            drop(out);
+            let page_id = att
+                .page_index
+                .and_then(|idx| {
+                    if idx >= 0 && (idx as usize) < page_ids.len() {
+                        Some(page_ids[idx as usize].clone())
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| page_ids.first().cloned());
             let conn = self.lock()?;
-            let _ = conn.execute(
+            conn.execute(
                 "INSERT INTO attachments(id, note_id, page_id, kind, rel_path, mime, \
                  size_bytes, width, height, duration_ms) \
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 params![new_id(), note_id, page_id, att.kind, rel_path, att.mime,
                         att.size_bytes, att.width, att.height, att.duration_ms],
-            );
+            )?;
         }
         let conn = self.lock()?;
         Self::rebuild_fts(&conn, &note_id)?;
@@ -1123,7 +1312,7 @@ impl NoteCore {
                 }
             }
             if page.strokes_json.as_deref().map(|s| s.len() > 2).unwrap_or(false) {
-                doc.push_str("<w:p><w:r><w:t xml:space=\"preserve\">[Hinh ve taykem theo trong MalNote]</w:t></w:r></w:p>");
+                doc.push_str("<w:p><w:r><w:t xml:space=\"preserve\">[Hình vẽ tay kèm theo trong MalNote]</w:t></w:r></w:p>");
             }
         }
         if !detail.attachments.is_empty() {
@@ -1309,6 +1498,194 @@ mod tests {
         assert!(core.list_trash().unwrap().is_empty());
         assert!(!media.join(file_name).exists());
         assert!(core.get_note(note_id).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn punctuation_query_returns_empty_and_import_keeps_title() {
+        let (core, dir) = temp_core();
+        let note_id = core.create_note(None, "".into()).unwrap();
+        let page_id = core.get_note(note_id.clone()).unwrap().pages[0].id.clone();
+        core.save_page_text(note_id.clone(), page_id, "noi dung".into()).unwrap();
+
+        // A query made only of punctuation must not error out FTS5.
+        let list = core
+            .list_notes(None, Some("!!! ???".into()), None,
+                        SortField::UpdatedAt, SortDirection::Desc, None, None, 10)
+            .unwrap();
+        assert_eq!(list.total, 0);
+        assert!(list.items.is_empty());
+
+        // An imported note with a title keeps that title after page 0 is edited.
+        core.set_title(note_id.clone(), "Tieu de goc".into()).unwrap();
+        let pkg = dir.join("pkg.mnote");
+        core.export_mnote(note_id.clone(), pkg.to_string_lossy().into_owned()).unwrap();
+        let imported_id = core.import_mnote(pkg.to_string_lossy().into_owned()).unwrap();
+        let imported = core.get_note(imported_id.clone()).unwrap();
+        assert_eq!(imported.title, "Tieu de goc");
+        core.save_page_text(imported_id.clone(), imported.pages[0].id.clone(), "dong moi".into())
+            .unwrap();
+        assert_eq!(core.get_note(imported_id).unwrap().title, "Tieu de goc");
+
+        // Quote-only queries and unbalanced quotes must not error out FTS5.
+        let quote_only = core
+            .list_notes(None, Some("\"\" \"\"".into()), None,
+                        SortField::UpdatedAt, SortDirection::Desc, None, None, 10)
+            .unwrap();
+        assert_eq!(quote_only.total, 0);
+        let quoted = core
+            .list_notes(None, Some("\"dong\"".into()), None,
+                        SortField::UpdatedAt, SortDirection::Desc, None, None, 10)
+            .unwrap();
+        assert!(quoted.total >= 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn format_paging_and_attachment_maintenance() {
+        let (core, dir) = temp_core();
+        let note_id = core.create_note(None, "".into()).unwrap();
+        let detail = core.get_note(note_id.clone()).unwrap();
+        assert_eq!(detail.font_size, 17);
+        assert_eq!(detail.font_family, "sans");
+        assert_eq!(detail.text_align, "start");
+        assert!(!detail.is_bold);
+
+        // Format persists and invalid values are rejected.
+        core.set_format(note_id.clone(), 24, "serif".into(), "center".into(), true)
+            .unwrap();
+        let detail = core.get_note(note_id.clone()).unwrap();
+        assert_eq!(detail.font_size, 24);
+        assert_eq!(detail.font_family, "serif");
+        assert_eq!(detail.text_align, "center");
+        assert!(detail.is_bold);
+        assert!(core.set_format(note_id.clone(), 99, "sans".into(), "start".into(), false).is_err());
+        assert!(core.set_format(note_id.clone(), 17, "comic".into(), "start".into(), false).is_err());
+
+        // Emptying page 0 clears the auto title; clearing a manual title
+        // immediately falls back to the first line of page 0.
+        let page0 = detail.pages[0].id.clone();
+        core.save_page_text(note_id.clone(), page0.clone(), "dong dau".into()).unwrap();
+        assert_eq!(core.get_note(note_id.clone()).unwrap().title, "dong dau");
+        core.save_page_text(note_id.clone(), page0.clone(), "".into()).unwrap();
+        assert_eq!(core.get_note(note_id.clone()).unwrap().title, "");
+        core.save_page_text(note_id.clone(), page0.clone(), "dong khac".into()).unwrap();
+        core.set_title(note_id.clone(), "Ten rieng".into()).unwrap();
+        core.set_title(note_id.clone(), "  ".into()).unwrap();
+        assert_eq!(core.get_note(note_id.clone()).unwrap().title, "dong khac");
+
+        // Attachments without a page fall back to page 0; deleting a page moves
+        // its attachments to a remaining page instead of orphaning them.
+        let media = dir.join("media");
+        std::fs::write(media.join("no-page.bin"), b"x").unwrap();
+        let att1 = core.add_attachment(
+            note_id.clone(), None, "PDF".into(), "no-page.bin".into(),
+            "application/pdf".into(), 1, 0, 0, None,
+        ).unwrap();
+        let d = core.get_note(note_id.clone()).unwrap();
+        assert_eq!(
+            d.attachments.iter().find(|a| a.id == att1).unwrap().page_id.as_deref(),
+            Some(page0.as_str())
+        );
+        let page1 = core.add_page(note_id.clone()).unwrap();
+        core.save_page_text(note_id.clone(), page1.id.clone(), "tam".into()).unwrap();
+        let att3 = core.add_attachment(
+            note_id.clone(), Some(page1.id.clone()), "PDF".into(), "p1.bin".into(),
+            "application/pdf".into(), 1, 0, 0, None,
+        ).unwrap();
+        core.delete_page(page1.id.clone()).unwrap();
+        let d = core.get_note(note_id.clone()).unwrap();
+        assert_eq!(d.pages.len(), 1);
+        assert_eq!(
+            d.attachments.iter().find(|a| a.id == att3).unwrap().page_id.as_deref(),
+            Some(page0.as_str())
+        );
+        // Deleting a page drops its undo entries, so undo applies the previous
+        // page0 entry instead of failing on the removed page.
+        let undone = core.undo(note_id.clone()).unwrap().unwrap();
+        assert_eq!(undone.id, page0);
+        core.save_page_text(note_id.clone(), page0.clone(), "dong khac".into()).unwrap();
+
+        // FTS queries containing quotes or punctuation never error.
+        let quoted = core
+            .list_notes(None, Some("dong \"khac".into()), None,
+                        SortField::UpdatedAt, SortDirection::Desc, None, None, 10)
+            .unwrap();
+        assert_eq!(quoted.total, 1);
+        core.save_page_text(note_id.clone(), page0.clone(), "noi dung co dau ngoac".into())
+            .unwrap();
+        let found = core
+            .list_notes(None, Some("noi".into()), None,
+                        SortField::UpdatedAt, SortDirection::Desc, None, None, 10)
+            .unwrap();
+        assert_eq!(found.total, 1);
+        let unbalanced = core
+            .list_notes(None, Some("\"noi".into()), None,
+                        SortField::UpdatedAt, SortDirection::Desc, None, None, 10)
+            .unwrap();
+        assert_eq!(unbalanced.total, 1);
+
+        // list_notes pagination reports has_more for remaining rows, not total.
+        for i in 0..3 {
+            core.create_note(None, format!("nota {i}")).unwrap();
+        }
+        let first = core
+            .list_notes(None, None, None, SortField::CreatedAt, SortDirection::Desc,
+                        None, None, 2)
+            .unwrap();
+        assert_eq!(first.items.len(), 2);
+        assert_eq!(first.total, 4);
+        assert!(first.has_more);
+        let last_item = first.items.last().unwrap();
+        let second = core
+            .list_notes(None, None, None, SortField::CreatedAt, SortDirection::Desc,
+                        Some(last_item.created_at.to_string()), Some(last_item.id.clone()), 2)
+            .unwrap();
+        assert_eq!(second.items.len(), 2);
+        assert!(!second.has_more);
+
+        // Format survives an .mnote roundtrip.
+        let fmt_pkg = dir.join("fmt.mnote");
+        core.export_mnote(note_id.clone(), fmt_pkg.to_string_lossy().into_owned()).unwrap();
+        let fmt_imported = core.import_mnote(fmt_pkg.to_string_lossy().into_owned()).unwrap();
+        let idet = core.get_note(fmt_imported).unwrap();
+        assert_eq!(idet.font_size, 24);
+        assert_eq!(idet.font_family, "serif");
+        assert_eq!(idet.text_align, "center");
+        assert!(idet.is_bold);
+
+        // Legacy v1 package (no format fields, no pages, attachment w/o page):
+        // imports with defaults, gets one editable page, media is copied and
+        // the attachment is attached to that page.
+        let legacy = dir.join("legacy.mnote");
+        {
+            let f = std::fs::File::create(&legacy).unwrap();
+            let mut z = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            z.start_file("note.json", opts).unwrap();
+            z.write_all(
+                br#"{"title":"Legacy","is_starred":false,"template":"lined","tags":[],"pages":[],"attachments":[{"kind":"PDF","rel_path":"doc.pdf","mime":"application/pdf","size_bytes":3,"width":0,"height":0,"duration_ms":null,"page_index":null}]}"#,
+            ).unwrap();
+            z.start_file("media/doc.pdf", opts).unwrap();
+            z.write_all(b"pdf").unwrap();
+            z.finish().unwrap();
+        }
+        let legacy_id = core.import_mnote(legacy.to_string_lossy().into_owned()).unwrap();
+        let legacy_detail = core.get_note(legacy_id).unwrap();
+        assert_eq!(legacy_detail.title, "Legacy");
+        assert_eq!(legacy_detail.pages.len(), 1);
+        assert_eq!(legacy_detail.font_size, 17);
+        assert_eq!(legacy_detail.font_family, "sans");
+        assert_eq!(legacy_detail.text_align, "start");
+        assert!(!legacy_detail.is_bold);
+        assert_eq!(legacy_detail.attachments.len(), 1);
+        assert_eq!(
+            legacy_detail.attachments[0].page_id.as_deref(),
+            Some(legacy_detail.pages[0].id.as_str())
+        );
+        assert!(core.media_dir.join(&legacy_detail.attachments[0].rel_path).exists());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -8,16 +8,23 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.RadioButton
+import androidx.compose.material3.RadioButtonDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -94,6 +101,7 @@ fun OverflowMenu(
     onRename: () -> Unit,
     onFullscreen: () -> Unit,
     onTag: () -> Unit,
+    onTheme: () -> Unit,
     onSaveAsFile: () -> Unit,
     onToggleStar: () -> Unit,
     onShare: () -> Unit,
@@ -108,7 +116,8 @@ fun OverflowMenu(
         Column(
             Modifier
                 .align(Alignment.TopEnd)
-                .padding(top = 58.dp, end = 10.dp)
+                .windowInsetsPadding(WindowInsets.safeDrawing)
+                .padding(top = 60.dp, end = 10.dp)
                 .width(310.dp)
                 .clip(RoundedCornerShape(28.dp))
                 .background(MalColors.MenuBg)
@@ -116,18 +125,20 @@ fun OverflowMenu(
                     interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
                     indication = null,
                 ) {}
+                .verticalScroll(rememberScrollState())
                 .padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             MenuPill(MalIcons.Align, "Sắp xếp trang", Modifier.fillMaxWidth()) { onSortPages() }
             MenuPill(MalIcons.Book, "Mẫu trang", Modifier.fillMaxWidth()) { onTemplate() }
-            MenuPill(MalIcons.TextBox, "Cài đặt trang", Modifier.fillMaxWidth()) { onPageSettings() }
+            MenuPill(MalIcons.TextBox, "Định dạng trang", Modifier.fillMaxWidth()) { onPageSettings() }
 
             DashedDivider(Modifier.padding(vertical = 6.dp))
 
             MenuTextRow("Đổi tên ghi chú") { onRename() }
             MenuTextRow("Toàn màn hình") { onFullscreen() }
             MenuTextRow("Tag") { onTag() }
+            MenuTextRow("Giao diện") { onTheme() }
             MenuTextRow("Lưu dưới dạng file") { onSaveAsFile() }
 
             DashedDivider(Modifier.padding(vertical = 6.dp))
@@ -181,7 +192,8 @@ fun AttachmentMenu(
         Column(
             Modifier
                 .align(Alignment.TopEnd)
-                .padding(top = 58.dp, end = 10.dp)
+                .windowInsetsPadding(WindowInsets.safeDrawing)
+                .padding(top = 60.dp, end = 10.dp)
                 .width(310.dp)
                 .clip(RoundedCornerShape(28.dp))
                 .background(MalColors.MenuBg)
@@ -189,6 +201,7 @@ fun AttachmentMenu(
                     interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
                     indication = null,
                 ) {}
+                .verticalScroll(rememberScrollState())
                 .padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
@@ -280,6 +293,51 @@ fun TagDialog(
         },
         dismissButton = {
             TextButton(onClick = onDismiss) { Text("Hủy", color = MalColors.TextSecondary) }
+        },
+    )
+}
+
+/** Light / dark / follow-system picker; applies immediately while open. */
+@Composable
+fun ThemeDialog(
+    current: ThemeMode,
+    onDismiss: () -> Unit,
+    onSelect: (ThemeMode) -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = MalColors.MenuBg,
+        title = { Text("Giao diện", color = MalColors.TextPrimary, fontWeight = FontWeight.Bold) },
+        text = {
+            Column {
+                ThemeMode.entries.forEach { mode ->
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .clickable { onSelect(mode) }
+                            .padding(vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        RadioButton(
+                            selected = mode == current,
+                            onClick = { onSelect(mode) },
+                            colors = RadioButtonDefaults.colors(
+                                selectedColor = MalColors.Accent,
+                                unselectedColor = MalColors.TextSecondary,
+                            ),
+                        )
+                        Text(
+                            ThemePrefs.label(mode),
+                            color = MalColors.TextPrimary,
+                            fontSize = 16.sp,
+                            modifier = Modifier.padding(start = 6.dp),
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("Đóng", color = MalColors.Accent) }
         },
     )
 }

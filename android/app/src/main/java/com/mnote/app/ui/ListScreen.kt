@@ -24,9 +24,9 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
@@ -47,11 +47,11 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -59,6 +59,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.mnote.app.data.NoteRepository
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import uniffi.note_core.FolderDto
@@ -90,6 +92,8 @@ private fun cursorValueOf(item: NoteSummary, field: SortField): String = when (f
 @Composable
 fun ListScreen(
     repo: NoteRepository,
+    themeMode: ThemeMode,
+    onThemeChange: (ThemeMode) -> Unit,
     onOpenNote: (String) -> Unit,
 ) {
     val context = LocalContext.current
@@ -98,29 +102,36 @@ fun ListScreen(
     var items by remember { mutableStateOf<List<NoteSummary>>(emptyList()) }
     var total by remember { mutableLongStateOf(0L) }
     var hasMore by remember { mutableStateOf(false) }
-    var loading by remember { mutableStateOf(false) }
+    var loading by remember { mutableStateOf(true) }
     var error by remember { mutableStateOf<String?>(null) }
     var message by remember { mutableStateOf<String?>(null) }
 
-    var sortField by remember { mutableStateOf(SortField.UPDATED_AT) }
-    var direction by remember { mutableStateOf(SortDirection.DESC) }
-    var folderId by remember { mutableStateOf<String?>(null) }
-    var query by remember { mutableStateOf("") }
-    var searchOpen by remember { mutableStateOf(false) }
+    // Saved across opening a note so Back returns to the same folder/search/sort.
+    var sortField by rememberSaveable { mutableStateOf(SortField.UPDATED_AT) }
+    var direction by rememberSaveable { mutableStateOf(SortDirection.DESC) }
+    var folderId by rememberSaveable { mutableStateOf<String?>(null) }
+    var query by rememberSaveable { mutableStateOf("") }
+    var searchOpen by rememberSaveable { mutableStateOf(false) }
 
     var folders by remember { mutableStateOf<List<FolderDto>>(emptyList()) }
     var showFolders by remember { mutableStateOf(false) }
     var showNewFolder by remember { mutableStateOf(false) }
     var newFolderName by remember { mutableStateOf("") }
-    var folderName by remember { mutableStateOf("Thư mục") }
+    var folderName by rememberSaveable { mutableStateOf("Thư mục") }
     var overflowOpen by remember { mutableStateOf(false) }
+    var showTheme by remember { mutableStateOf(false) }
 
     var showTrash by remember { mutableStateOf(false) }
     var trash by remember { mutableStateOf<List<NoteSummary>>(emptyList()) }
     var pendingPurge by remember { mutableStateOf<NoteSummary?>(null) }
+    var loadJob by remember { mutableStateOf<Job?>(null) }
 
     fun loadPage(reset: Boolean) {
-        scope.launch {
+        // A reset supersedes whatever was loading; concurrent appends are
+        // dropped so items are never duplicated or appended to a stale list.
+        if (!reset && loadJob?.isActive == true) return
+        if (reset) loadJob?.cancel()
+        loadJob = scope.launch {
             loading = true
             try {
                 if (query.isNotBlank()) {
@@ -145,12 +156,22 @@ fun ListScreen(
                     hasMore = items.size.toLong() < newTotal
                 }
                 error = null
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 error = e.message ?: "Lỗi tải danh sách"
             } finally {
                 loading = false
             }
         }
+    }
+
+    if (showTheme) {
+        ThemeDialog(
+            current = themeMode,
+            onDismiss = { showTheme = false },
+            onSelect = { onThemeChange(it) },
+        )
     }
 
     val importMnoteLauncher = rememberLauncherForActivityResult(
@@ -247,7 +268,17 @@ fun ListScreen(
                 IconButton(onClick = { importPdfLauncher.launch(arrayOf("application/pdf")) }) {
                     VecIcon(MalIcons.PdfPlus, "Tạo từ PDF")
                 }
-                IconButton(onClick = { searchOpen = !searchOpen; if (!searchOpen) { query = "" } }) {
+                IconButton(onClick = {
+                    if (searchOpen) {
+                        searchOpen = false
+                        query = ""
+                        // Closing search must reload the normal list; the
+                        // query LaunchedEffect is inactive once search is closed.
+                        loadPage(true)
+                    } else {
+                        searchOpen = true
+                    }
+                }) {
                     VecIcon(MalIcons.Search, "Tìm kiếm")
                 }
                 Box {
@@ -269,6 +300,10 @@ fun ListScreen(
                         DropdownMenuItem(
                             text = { Text("Thùng rác") },
                             onClick = { overflowOpen = false; showTrash = true },
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Giao diện") },
+                            onClick = { overflowOpen = false; showTheme = true },
                         )
                     }
                 }
@@ -366,7 +401,7 @@ fun ListScreen(
         if (error != null || message != null) {
             Text(
                 error ?: message ?: "",
-                color = if (error != null) Color(0xFFFF8A80) else MalColors.TextSecondary,
+                color = if (error != null) MalColors.Error else MalColors.TextSecondary,
                 fontSize = 13.sp,
                 modifier = Modifier
                     .align(Alignment.BottomStart)
@@ -514,7 +549,7 @@ fun ListScreen(
                                         }
                                     }) { Text("Khôi phục", color = MalColors.Accent) }
                                     TextButton(onClick = { pendingPurge = note }) {
-                                        Text("Xóa vĩnh viễn", color = Color(0xFFFF8A80))
+                                        Text("Xóa vĩnh viễn", color = MalColors.Error)
                                     }
                                 }
                             }
@@ -555,7 +590,7 @@ fun ListScreen(
                             error = e.message ?: "Xóa thất bại"
                         }
                     }
-                }) { Text("Xóa", color = Color(0xFFFF8A80)) }
+                }) { Text("Xóa", color = MalColors.Error) }
             },
             dismissButton = {
                 TextButton(onClick = { pendingPurge = null }) {

@@ -19,6 +19,7 @@ android/local.properties
 # Native lib + UniFFI bindings do CI sinh ra
 android/app/src/main/jniLibs/
 android/app/src/main/java/uniffi/
+android/keystore/
 
 .DS_Store
 .idea/

@@ -92,6 +92,16 @@ class NoteRepository(context: Context) {
     suspend fun setTemplate(noteId: String, template: String) =
         withContext(Dispatchers.IO) { core.setTemplate(noteId, template) }
 
+    suspend fun setFormat(
+        noteId: String,
+        fontSize: Long,
+        fontFamily: String,
+        textAlign: String,
+        isBold: Boolean,
+    ) = withContext(Dispatchers.IO) {
+        core.setFormat(noteId, fontSize, fontFamily, textAlign, isBold)
+    }
+
     suspend fun softDelete(noteId: String) =
         withContext(Dispatchers.IO) { core.softDelete(noteId) }
 
@@ -132,10 +142,17 @@ class NoteRepository(context: Context) {
             ?: "bin"
         val fileName = "${UUID.randomUUID()}.$ext"
         val dest = File(mediaDir, fileName)
-        appContext.contentResolver.openInputStream(uri)?.use { input ->
-            dest.outputStream().use { output -> input.copyTo(output) }
-        } ?: return@withContext null
-        attachFileInternal(noteId, pageId, dest, kind, mime)
+        try {
+            val copied = appContext.contentResolver.openInputStream(uri)?.use { input ->
+                dest.outputStream().use { output -> input.copyTo(output) }
+                true
+            } ?: false
+            if (!copied) error("Không mở được tệp đã chọn")
+            attachFileInternal(noteId, pageId, dest, kind, mime)
+        } catch (e: Exception) {
+            dest.delete()
+            throw e
+        }
     }
 
     /** Register a file that is already on disk (camera capture, voice recording). */
@@ -147,8 +164,13 @@ class NoteRepository(context: Context) {
         mime: String,
     ): AttachmentDto? = withContext(Dispatchers.IO) {
         val dest = File(mediaDir, "${UUID.randomUUID()}.${source.extension.ifBlank { "bin" }}")
-        source.inputStream().use { input -> dest.outputStream().use { input.copyTo(it) } }
-        attachFileInternal(noteId, pageId, dest, kind, mime)
+        try {
+            source.inputStream().use { input -> dest.outputStream().use { input.copyTo(it) } }
+            attachFileInternal(noteId, pageId, dest, kind, mime)
+        } catch (e: Exception) {
+            dest.delete()
+            throw e
+        }
     }
 
     private fun attachFileInternal(
@@ -188,11 +210,14 @@ class NoteRepository(context: Context) {
     /** Export the note as .mnote into a cache file, then copy it to [destUri] (SAF). */
     suspend fun exportMnoteToUri(noteId: String, destUri: Uri) = withContext(Dispatchers.IO) {
         val tmp = File(appContext.cacheDir, "export-$noteId.mnote")
-        core.exportMnote(noteId, tmp.absolutePath)
-        appContext.contentResolver.openOutputStream(destUri)?.use { out ->
-            tmp.inputStream().use { it.copyTo(out) }
+        try {
+            core.exportMnote(noteId, tmp.absolutePath)
+            val out = appContext.contentResolver.openOutputStream(destUri)
+                ?: error("Không mở được tệp đích")
+            out.use { tmp.inputStream().use { it.copyTo(out) } }
+        } finally {
+            tmp.delete()
         }
-        tmp.delete()
     }
 
     suspend fun exportTextFile(noteId: String): File = withContext(Dispatchers.IO) {
@@ -209,9 +234,9 @@ class NoteRepository(context: Context) {
     }
 
     suspend fun copyFileToUri(file: File, uri: Uri) = withContext(Dispatchers.IO) {
-        appContext.contentResolver.openOutputStream(uri)?.use { out ->
-            file.inputStream().use { it.copyTo(out) }
-        }
+        val out = appContext.contentResolver.openOutputStream(uri)
+            ?: error("Không mở được tệp đích")
+        out.use { file.inputStream().use { it.copyTo(out) } }
     }
 
     /**
@@ -223,6 +248,7 @@ class NoteRepository(context: Context) {
         val detail = core.getNote(noteId)
         val outFile = File(appContext.cacheDir, "export-$noteId.pdf")
         val doc = PdfDocument()
+        try {
         val pageWidth = 595 // A4
         val pageHeight = 842
         val margin = 48f
@@ -293,7 +319,9 @@ class NoteRepository(context: Context) {
         }
 
         outFile.outputStream().use { doc.writeTo(it) }
-        doc.close()
+        } finally {
+            doc.close()
+        }
         outFile
     }
 
@@ -336,11 +364,13 @@ class NoteRepository(context: Context) {
 
     suspend fun importMnoteFromUri(uri: Uri): String = withContext(Dispatchers.IO) {
         val tmp = File(appContext.cacheDir, "import-${UUID.randomUUID()}.mnote")
-        appContext.contentResolver.openInputStream(uri)?.use { input ->
-            tmp.outputStream().use { input.copyTo(it) }
-        } ?: error("cannot open picked file")
-        val id = core.importMnote(tmp.absolutePath)
-        tmp.delete()
-        id
+        try {
+            val input = appContext.contentResolver.openInputStream(uri)
+                ?: error("Không mở được tệp đã chọn")
+            input.use { tmp.outputStream().use { it.copyTo(input) } }
+            core.importMnote(tmp.absolutePath)
+        } finally {
+            tmp.delete()
+        }
     }
 }

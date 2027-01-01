@@ -50,6 +50,7 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -91,6 +92,7 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import com.mnote.app.data.NoteRepository
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -108,6 +110,8 @@ private val ALIGNS = listOf(TextAlign.Start, TextAlign.Center, TextAlign.End)
 private val TEMPLATES = listOf("blank", "lined", "grid", "dotted")
 private val FONT_FAMILIES = listOf(FontFamily.SansSerif, FontFamily.Serif, FontFamily.Monospace)
 private val FONT_FAMILY_LABELS = listOf("Nét đều", "Có chân", "Đơn cách")
+private val FONT_FAMILY_KEYS = listOf("sans", "serif", "mono")
+private val ALIGN_KEYS = listOf("start", "center", "end")
 
 /** Number of text lines that fit on one logical page before overflow goes to the next page. */
 private const val PAGE_LINES = 18
@@ -208,6 +212,8 @@ private fun openAttachment(context: Context, file: File, mime: String) {
 fun EditorScreen(
     repo: NoteRepository,
     noteId: String,
+    themeMode: ThemeMode,
+    onThemeChange: (ThemeMode) -> Unit,
     onBack: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -234,6 +240,7 @@ fun EditorScreen(
     var showExportFormat by remember { mutableStateOf(false) }
     var showSortPages by remember { mutableStateOf(false) }
     var showFormat by remember { mutableStateOf(false) }
+    var showTheme by remember { mutableStateOf(false) }
     var showRename by remember { mutableStateOf(false) }
     var renameText by remember { mutableStateOf("") }
     var sortIds by remember { mutableStateOf<List<String>>(emptyList()) }
@@ -251,6 +258,7 @@ fun EditorScreen(
     var viewportHeightPx by remember { mutableIntStateOf(0) }
     var contentWidthPx by remember { mutableStateOf(0f) }
     var pendingSplitJob by remember { mutableStateOf<Job?>(null) }
+    var splitVersion by remember(noteId) { mutableIntStateOf(0) }
     var normalized by remember(noteId) { mutableStateOf(false) }
     var focusPending by remember { mutableStateOf(false) }
     var scrolledPage by remember(noteId) { mutableIntStateOf(-1) }
@@ -295,6 +303,16 @@ fun EditorScreen(
         }
     }
 
+    /** Wait for in-flight page splits and read a detail that matches disk. */
+    suspend fun fetchDetailConsistent(): NoteDetail {
+        while (true) {
+            pendingSplitJob?.join()
+            val epoch = splitVersion
+            val refreshed = repo.getNote(noteId)
+            if (epoch == splitVersion && pendingSplitJob?.isActive != true) return refreshed
+        }
+    }
+
     fun finishAndBack() {
         if (leaving) return
         leaving = true
@@ -319,7 +337,7 @@ fun EditorScreen(
             try {
                 pendingSplitJob?.join()
                 flushCurrentPage()
-                val refreshed = repo.getNote(noteId)
+                val refreshed = fetchDetailConsistent()
                 detail = refreshed
                 applyPage(refreshed.pages, index)
                 if (focus && !readingMode && !drawMode) focusPending = true
@@ -336,7 +354,7 @@ fun EditorScreen(
                 pendingSplitJob?.join()
                 flushCurrentPage()
                 val created = repo.addPage(noteId)
-                val refreshed = repo.getNote(noteId)
+                val refreshed = fetchDetailConsistent()
                 detail = refreshed
                 val idx = refreshed.pages.indexOfFirst { it.id == created.id }
                 applyPage(refreshed.pages, if (idx >= 0) idx else refreshed.pages.lastIndex)
@@ -416,7 +434,11 @@ fun EditorScreen(
             val tail = t.substring(splitOff)
             pageTexts[idx] = head
             if (idx + 1 < pageTexts.size) {
-                pageTexts[idx + 1] = tail + pageTexts[idx + 1]
+                val next = pageTexts[idx + 1]
+                // Keep a line boundary when the overflow tail joins the next
+                // page, otherwise its last line and the next page's first line
+                // would be glued together.
+                pageTexts[idx + 1] = if (next.isEmpty()) tail else tail + "\n" + next
             } else {
                 pageTexts.add(tail)
             }
@@ -450,7 +472,13 @@ fun EditorScreen(
         val targetText = pageTexts.getOrElse(cursorPage) { "" }
         pageIndex = cursorPage
         if (cursorPage != activeIndex) focusPending = true
-        loadedPageId = if (cursorPage < existingCount) note.pages[cursorPage].id else null
+        // Optimistic pages still hold temporary "pending-N" ids that are not in
+        // SQLite yet; never point the autosave/undo paths at them.
+        loadedPageId = if (cursorPage < existingCount) {
+            note.pages[cursorPage].id.takeIf { !it.startsWith("pending-") }
+        } else {
+            null
+        }
         savedText = targetText
         field = TextFieldValue(
             targetText,
@@ -463,30 +491,40 @@ fun EditorScreen(
         }
         layoutResult = null
 
+        // Splits are serialized: a newer split waits for the previous one and
+        // supersedes it (only the latest optimistic state writes to disk), so
+        // rapid overflows/held keys can never create duplicate pages or lose
+        // text to a stale refresh.
+        splitVersion += 1
+        val myVersion = splitVersion
+        val previousJob = pendingSplitJob
         pendingSplitJob = scope.launch {
+            previousJob?.join()
+            if (myVersion != splitVersion) return@launch
             try {
-                for (i in 0 until minOf(existingCount, pageTexts.size)) {
-                    val old = note.pages[i]
-                    if (!old.id.startsWith("pending-") && old.bodyText != pageTexts[i]) {
-                        repo.savePageText(noteId, old.id, pageTexts[i])
+                val db = repo.getNote(noteId)
+                val optimistic = detail?.pages ?: return@launch
+                for (i in optimistic.indices) {
+                    val text = optimistic[i].bodyText
+                    val dbPage = db.pages.getOrNull(i)
+                    if (dbPage != null) {
+                        if (dbPage.bodyText != text) repo.savePageText(noteId, dbPage.id, text)
+                    } else {
+                        val created = repo.addPage(noteId)
+                        if (text.isNotEmpty()) repo.savePageText(noteId, created.id, text)
                     }
                 }
-                for (i in existingCount until pageTexts.size) {
-                    val created = repo.addPage(noteId)
-                    if (pageTexts[i].isNotEmpty()) {
-                        repo.savePageText(noteId, created.id, pageTexts[i])
-                    }
-                }
+                if (myVersion != splitVersion) return@launch
                 val refreshed = repo.getNote(noteId)
+                if (myVersion != splitVersion) return@launch
+                val activeSaved = optimistic.getOrNull(pageIndex)?.bodyText ?: ""
                 detail = refreshed
-                if (pageIndex == cursorPage) {
-                    val targetPage = refreshed.pages.getOrNull(cursorPage)
-                    if (targetPage != null) {
-                        loadedPageId = targetPage.id
-                        if (field.text == targetText) {
-                            savedText = targetText
-                            strokes = strokesFromJson(targetPage.strokesJson)
-                        }
+                val targetPage = refreshed.pages.getOrNull(pageIndex)
+                if (targetPage != null) {
+                    loadedPageId = targetPage.id
+                    savedText = activeSaved
+                    if (field.text == activeSaved) {
+                        strokes = strokesFromJson(targetPage.strokesJson)
                     }
                 }
             } catch (e: Exception) {
@@ -530,7 +568,7 @@ fun EditorScreen(
     fun refreshDetail() {
         scope.launch {
             try {
-                detail = repo.getNote(noteId)
+                detail = fetchDetailConsistent()
             } catch (e: Exception) {
                 error = e.message ?: "Không tải được ghi chú"
             }
@@ -727,8 +765,18 @@ fun EditorScreen(
             showExportFormat -> showExportFormat = false
             showSortPages -> showSortPages = false
             showTags -> showTags = false
+            showTheme -> showTheme = false
             fullscreen -> fullscreen = false
             else -> finishAndBack()
+        }
+    }
+
+    DisposableEffect(noteId) {
+        onDispose {
+            try { recorder?.stop() } catch (e: Exception) { /* ignore */ }
+            try { recorder?.release() } catch (e: Exception) { /* ignore */ }
+            recorder = null
+            recording = false
         }
     }
 
@@ -736,10 +784,38 @@ fun EditorScreen(
     LaunchedEffect(noteId) {
         try {
             val loaded = repo.getNote(noteId)
+            fontSizeIdx = FONT_SIZES.indexOf(loaded.fontSize.toInt()).takeIf { it >= 0 } ?: 2
+            fontFamilyIdx = FONT_FAMILY_KEYS.indexOf(loaded.fontFamily).takeIf { it >= 0 } ?: 0
+            alignIdx = ALIGN_KEYS.indexOf(loaded.textAlign).takeIf { it >= 0 } ?: 0
+            bold = loaded.isBold
             detail = loaded
             applyPage(loaded.pages, 0)
         } catch (e: Exception) {
             error = e.message ?: "Không tải được ghi chú"
+        }
+    }
+
+    // Persist note-level format whenever the user changes font/size/alignment/
+    // bold, then re-check whether the larger text overflows the active page.
+    LaunchedEffect(fontSizeIdx, fontFamilyIdx, bold, alignIdx, detail?.id) {
+        val d = detail ?: return@LaunchedEffect
+        val size = FONT_SIZES[fontSizeIdx].toLong()
+        val family = FONT_FAMILY_KEYS[fontFamilyIdx]
+        val align = ALIGN_KEYS[alignIdx]
+        if (d.fontSize == size && d.fontFamily == family &&
+            d.textAlign == align && d.isBold == bold
+        ) {
+            return@LaunchedEffect
+        }
+        try {
+            pendingSplitJob?.join()
+            repo.setFormat(noteId, size, family, align, bold)
+            if (loadedPageId != null && contentWidthPx > 1f) applyTextChange(field)
+            detail = fetchDetailConsistent()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            error = e.message ?: "Lưu định dạng thất bại"
         }
     }
 
@@ -753,9 +829,14 @@ fun EditorScreen(
         if (text == savedText) return@LaunchedEffect
         delay(600)
         try {
+            // A pending automatic split owns the page ids; let it finish first.
+            pendingSplitJob?.join()
+            if (loadedPageId != pid) return@LaunchedEffect
             repo.savePageText(noteId, pid, text)
-            detail = repo.getNote(noteId)
             if (loadedPageId == pid) savedText = text
+            detail = fetchDetailConsistent()
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             error = e.message ?: "Lưu thất bại"
         }
@@ -1142,9 +1223,11 @@ fun EditorScreen(
                             ToolButton(MalIcons.Undo, "Hoàn tác", false) {
                                 scope.launch {
                                     try {
+                                        pendingSplitJob?.join()
+                                        flushCurrentPage()
                                         val page = repo.undo(noteId)
                                         if (page != null) {
-                                            val refreshed = repo.getNote(noteId)
+                                            val refreshed = fetchDetailConsistent()
                                             detail = refreshed
                                             val idx = refreshed.pages.indexOfFirst { it.id == page.id }
                                             if (idx >= 0) applyPage(refreshed.pages, idx)
@@ -1159,9 +1242,11 @@ fun EditorScreen(
                             ToolButton(MalIcons.Redo, "Làm lại", false) {
                                 scope.launch {
                                     try {
+                                        pendingSplitJob?.join()
+                                        flushCurrentPage()
                                         val page = repo.redo(noteId)
                                         if (page != null) {
-                                            val refreshed = repo.getNote(noteId)
+                                            val refreshed = fetchDetailConsistent()
                                             detail = refreshed
                                             val idx = refreshed.pages.indexOfFirst { it.id == page.id }
                                             if (idx >= 0) applyPage(refreshed.pages, idx)
@@ -1179,7 +1264,7 @@ fun EditorScreen(
                     if ((error ?: message) != null) {
                         Text(
                             error ?: message ?: "",
-                            color = if (error != null) Color(0xFFFF8A80) else MalColors.TextSecondary,
+                            color = if (error != null) MalColors.Error else MalColors.TextSecondary,
                             fontSize = 12.sp,
                             modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
                         )
@@ -1193,7 +1278,7 @@ fun EditorScreen(
                 onClick = { fullscreen = false },
                 modifier = Modifier.align(Alignment.TopEnd).padding(6.dp),
             ) {
-                VecIcon(MalIcons.More, "Thoát toàn màn hình", tint = MalColors.TextSecondary, size = 20.dp)
+                VecIcon(MalIcons.Close, "Thoát toàn màn hình", tint = MalColors.TextSecondary, size = 22.dp)
             }
         }
     }
@@ -1208,7 +1293,7 @@ fun EditorScreen(
                 showSortPages = true
             },
             onTemplate = { showOverflow = false; showTemplate = true },
-            onPageSettings = { showOverflow = false; showTemplate = true },
+            onPageSettings = { showOverflow = false; showFormat = true },
             onRename = {
                 showOverflow = false
                 renameText = detail?.title ?: ""
@@ -1216,13 +1301,14 @@ fun EditorScreen(
             },
             onFullscreen = { showOverflow = false; fullscreen = true },
             onTag = { showOverflow = false; showTags = true },
+            onTheme = { showOverflow = false; showTheme = true },
             onSaveAsFile = { showOverflow = false; showExportFormat = true },
             onToggleStar = {
                 val target = !detail!!.isStarred
                 scope.launch {
                     try {
                         repo.setStarred(noteId, target)
-                        detail = repo.getNote(noteId)
+                        detail = fetchDetailConsistent()
                     } catch (e: Exception) {
                         error = e.message ?: "Đổi yêu thích thất bại"
                     }
@@ -1240,6 +1326,14 @@ fun EditorScreen(
                     }
                 }
             },
+        )
+    }
+
+    if (showTheme) {
+        ThemeDialog(
+            current = themeMode,
+            onDismiss = { showTheme = false },
+            onSelect = { onThemeChange(it) },
         )
     }
 
@@ -1288,7 +1382,7 @@ fun EditorScreen(
                             ids = ids + repo.createTag(newTagName)
                         }
                         repo.setTags(noteId, ids.toList())
-                        detail = repo.getNote(noteId)
+                        detail = fetchDetailConsistent()
                         message = "Đã lưu tag"
                     } catch (e: Exception) {
                         error = e.message ?: "Lưu tag thất bại"
@@ -1326,7 +1420,7 @@ fun EditorScreen(
                     scope.launch {
                         try {
                             repo.setTitle(noteId, newTitle)
-                            detail = repo.getNote(noteId)
+                            detail = fetchDetailConsistent()
                             message = if (newTitle.isEmpty()) "Đã bỏ tên tự đặt" else "Đã đổi tên"
                         } catch (e: Exception) {
                             error = e.message ?: "Đổi tên thất bại"
@@ -1453,7 +1547,7 @@ fun EditorScreen(
                                 scope.launch {
                                     try {
                                         repo.setTemplate(noteId, template)
-                                        detail = repo.getNote(noteId)
+                                        detail = fetchDetailConsistent()
                                     } catch (e: Exception) {
                                         error = e.message ?: "Đổi mẫu trang thất bại"
                                     }
@@ -1564,12 +1658,18 @@ fun EditorScreen(
                                             val deletingCurrent = targetId == loadedPageId
                                             if (!deletingCurrent) flushCurrentPage()
                                             repo.deletePage(targetId)
-                                            val refreshed = repo.getNote(noteId)
+                                            val refreshed = fetchDetailConsistent()
                                             detail = refreshed
                                             sortIds = refreshed.pages.map { it.id }
                                             if (deletingCurrent) {
                                                 val nextIdx = pageIndex.coerceAtMost(refreshed.pages.lastIndex)
                                                 applyPage(refreshed.pages, nextIdx)
+                                            } else {
+                                                // A page before the active one may have
+                                                // shifted its index; keep pointing at the
+                                                // same loaded page id.
+                                                val newIdx = refreshed.pages.indexOfFirst { it.id == loadedPageId }
+                                                if (newIdx >= 0) pageIndex = newIdx
                                             }
                                             message = "Đã xóa trang"
                                         } catch (e: Exception) {
@@ -1579,7 +1679,7 @@ fun EditorScreen(
                                 },
                                 contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
                             ) {
-                                Text("Xóa", color = Color(0xFFFF8A80), fontSize = 12.sp)
+                                Text("Xóa", color = MalColors.Error, fontSize = 12.sp)
                             }
                         }
                     }
@@ -1590,9 +1690,10 @@ fun EditorScreen(
                     showSortPages = false
                     scope.launch {
                         try {
+                            pendingSplitJob?.join()
                             flushCurrentPage()
                             repo.reorderPages(noteId, sortIds)
-                            val refreshed = repo.getNote(noteId)
+                            val refreshed = fetchDetailConsistent()
                             detail = refreshed
                             applyPage(refreshed.pages, 0)
                             message = "Đã sắp xếp trang"

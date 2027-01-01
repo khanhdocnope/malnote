@@ -11,7 +11,7 @@
 │            ▼  (mọi lời gọi qua Dispatchers.IO, chỉ DTO nhỏ qua FFI)                 │
 │  NoteRepository  ── xuất PDF bằng Android PdfDocument, copy file qua SAF           │
 └──────────────────────────────────┬──────────────────────────────────────────────────┘
-                                   │ UniFFI + JNA (libnote_core.so, arm64-v8a)
+                     │ UniFFI + JNA (libnote_core.so, arm64-v8a + armeabi-v7a)
 ┌──────────────────────────────────▼──────────────────────────────────────────────────┐
 │  rust/note_core (NoteCore)                                                          │
 │    ├── SQLite WAL + FTS5: notes, pages, attachments, folders, tags, note_tags      │
@@ -36,7 +36,7 @@
 ## Đa trang (paging)
 
 Trang là một "tờ giấy" logic cao cố định `PAGE_LINES = 18` dòng (dòng cao
-`1.5 × cỡ chữ`), nền `#1C1C1E` bo góc 14dp trên nền đen. **Tất cả các trang
+`1.5 × cỡ chữ`), nền bề mặt bo góc 14dp (đổi theo giao diện sáng/tối). **Tất cả các trang
 được xếp dọc trong một `LazyColumn`** (`itemsIndexed` theo `page.id`), giữa hai
 trang là khoảng đen + nhãn `Trang N` nên luôn thấy rõ ranh giới. Vuốt dọc để
 xem trang trên/dưới; chạm vào trang khác để biến nó thành trang đang soạn
@@ -54,15 +54,29 @@ Paging dùng `TextMeasurer` (cùng `TextStyle`, cùng bề rộng nội dung v�
    có trang thì `add_page` tạo trang mới). Cursor di chuyển theo phần tràn.
    Thuật toán lặp để dán văn bản rất dài có thể tạo nhiều trang liên tiếp.
 3. Các trang bị thay đổi được lưu qua `save_page_text`, sau đó `get_note` để
-   đồng bộ lại ID trang thật.
+   đồng bộ lại ID trang thật. Việc lưu được **xếp hàng tuần tự** (`pendingSplitJob`
+   + `splitVersion`): lần tách sau chờ lần trước xong và chỉ trạng thái mới nhất
+   mới ghi DB, nên gõ giữ phím/dán dài không tạo trang trùng hay mất chữ.
+   Đổi định dạng (cỡ/phông/đậm/căn lề) cũng chạy lại kiểm tra tràn trang.
 
 Nhờ vậy: gõ Enter quá 18 dòng sẽ tự sinh trang 2 (chỉ báo `2/2`), không còn
 "mãi ở trang 1"; "+ Trang" vẫn dùng để thêm trang thủ công.
 
+## Giao diện sáng / tối
+
+- `ThemeMode` = `SYSTEM | LIGHT | DARK`, lưu trong SharedPreferences
+  (`malnote_settings/theme_mode`), chọn trong menu `...` → **Giao diện** ở cả
+  danh sách và soạn thảo.
+- `MalColors` giữ palette hiện tại bằng Compose state; đổi giao diện cập nhật
+  ngay mọi màn hình/dialog đang mở. Chỉ dùng đen–trắng–xám, đỏ nhạt cho lỗi.
+- `MalNoteTheme` đặt màu icon thanh trạng thái/thanh điều hướng theo nền sáng/tối.
+- Định dạng ghi chú (`font_size`, `font_family`, `text_align`, `is_bold`) lưu
+  trong bảng `notes` (tự migrate cột mới) và đi kèm `note.json` khi xuất `.mnote`.
+
 ## Bàn phím / IME / insets
 
-- `enableEdgeToEdge()` với `SystemBarStyle.dark` (nền AMOLED đen, icon thanh hệ
-  thống màu sáng).
+- `enableEdgeToEdge()` + icon thanh hệ thống sáng/tối tự đổi theo giao diện
+  (`WindowCompat.getInsetsController`).
 - `android:windowSoftInputMode="adjustResize"` trong Manifest.
 - Root mỗi màn hình dùng `Modifier.windowInsetsPadding(WindowInsets.safeDrawing)`
   — `safeDrawing` gồm status bar + navigation bar + bàn phím (IME). Khi bàn phím

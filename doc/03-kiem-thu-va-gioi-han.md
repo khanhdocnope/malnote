@@ -12,9 +12,15 @@ Mỗi push lên `main` chạy workflow `MalNote CI`:
      rỗng thì tự lấy lại dòng đầu.
    - Thùng rác: `list_trash` → `restore_note` → ghi chú trở lại danh sách;
      `purge_note` xóa hẳn khỏi DB và xóa file media.
-2. **Android build** — build `libnote_core.so` arm64-v8a, sinh binding UniFFI
-   Kotlin, `./gradlew :app:assembleDebug`.
-3. Artifact: `malnote-debug-apk` và `malnote-source-zip`.
+   - Định dạng theo ghi chú (`set_format`) lưu DB và đi kèm `.mnote`.
+   - Truy vấn FTS5 toàn dấu câu / có dấu nháy không gây lỗi.
+   - Xóa trang chuyển đính kèm sang trang còn lại và dọn undo entry của trang.
+   - `list_notes` `has_more` đúng khi phân trang bằng con trỏ.
+2. **Android build** — build `libnote_core.so` cho `arm64-v8a` và `armeabi-v7a`
+   (link API 26, căn 16 KB), sinh binding UniFFI Kotlin, dùng keystore debug cố
+   định, `./gradlew :app:assembleDebug`.
+3. Artifact: `malnote-debug-apk`, `malnote-source-zip`, và release `apk-latest`
+   chứa `malnote-debug.apk` tải trực tiếp.
 
 > Không chạy cargo/gradle trên máy local (xem `AGENTS.md`).
 
@@ -62,8 +68,29 @@ Mỗi push lên `main` chạy workflow `MalNote CI`:
 - [ ] Bấm Checklist trên dòng trống: điền `- [ ] ` vào dòng đó, con trỏ sau dấu.
 - [ ] Bấm Hộp văn bản: chèn một dòng mới, không thêm 2 dòng trống.
 
+### Giao diện sáng/tối
+- [ ] Menu `...` (cả danh sách lẫn soạn thảo) → Giao diện → chọn Sáng / Tối /
+      Theo hệ thống: đổi ngay, không cần mở lại app; thanh trạng thái đổi icon
+      sáng/tối tương ứng.
+- [ ] Đóng hẳn app rồi mở lại: giao diện đã chọn vẫn được giữ.
+- [ ] Màu chỉ gồm đen/trắng/xám; chữ báo lỗi là đỏ nhạt.
+
+### Sửa lỗi đã làm (0.2.0)
+- [ ] Gõ giữ phím để tràn trang liên tiếp: không sinh trang trùng, không mất
+      chữ; nội dung tràn nối vào trang sau có xuống dòng tách biệt.
+- [ ] Đổi cỡ chữ/phông/đậm làm văn bản tràn trang: tự tách sang trang sau.
+- [ ] Bấm Hoàn tác / Làm lại ngay sau khi gõ: áp dụng đúng bản vừa gõ.
+- [ ] Xóa một trang không phải trang đang sửa trong "Sắp xếp trang": số trang
+      chỉ báo vẫn trỏ đúng trang đang mở.
+- [ ] Đóng ô tìm kiếm ở danh sách: danh sách hiện lại đầy đủ (không kẹt kết quả
+      tìm kiếm cũ).
+- [ ] Định dạng ghi chú (phông/cỡ/đậm/căn lề) còn nguyên sau khi đóng rồi mở
+      lại và sau khi xuất/nhập `.mnote`.
+
 ### Khác
 - [ ] Gõ chữ rồi bấm Back ngay: quay lại danh sách, mở lại vẫn còn chữ vừa gõ.
+- [ ] Cài release `apk-latest` lên máy 32-bit và máy 64-bit: cài đặt thành công;
+      bản sau cài đè lên bản trước không cần gỡ.
 - [ ] Xóa ghi chú → menu `...` danh sách → Thùng rác → Khôi phục được; Xóa
       vĩnh viễn hỏi xác nhận.
 - [ ] Đính kèm ảnh/PDF/âm thanh: chạm vào mở được bằng ứng dụng ngoài.
@@ -76,9 +103,13 @@ Mỗi push lên `main` chạy workflow `MalNote CI`:
 - **Nét vẽ tay** lưu đầy đủ trong DB và `.mnote` (JSON), chưa render vào PDF /
   Word / TXT vì không có bộ raster hoá nét vẽ trong core; `.mnote` là định dạng
   giữ trọn vẹn.
-- **Định dạng trình bày** (phông, cỡ, đậm, căn lề) hiện là trạng thái của màn
-  soạn thảo, chưa lưu theo từng ghi chú/đoạn vào DB; mở lại ghi chú dùng mặc
-  định (Sans 17sp). Nội dung chữ không mất.
+- **Định dạng trình bày** (phông, cỡ, đậm, căn lề) lưu theo **cả ghi chú**
+  (không theo từng đoạn/chữ cái) trong DB và `.mnote`; ghi chú cũ chưa có định
+  dạng dùng mặc định Sans 17sp.
+- **Trang tự động** đếm theo dòng bố cục (18 dòng, dùng chung cỡ chữ của ghi
+  chú); đổi định dạng giữa chừng sẽ tự kiểm tra tràn trang.
+- **APK debug** ký bằng khóa debug công khai (lưu ở release `signing-key`) để
+  cài trực tiếp và cập nhật đè được; không dùng cho phát hành cửa hàng.
 - **PDF xuất** dùng font hệ thống của Android, vẽ từng trang nên chữ tiếng Việt
   đúng dấu; không nhúng đính kèm dạng ảnh (chỉ liệt kê).
 - **Word xuất** là `.docx` tối giản (ZIP/XML) gồm tiêu đề, từng trang và danh

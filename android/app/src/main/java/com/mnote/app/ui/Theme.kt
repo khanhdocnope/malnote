@@ -1,14 +1,24 @@
 package com.mnote.app.ui
 
+import android.app.Activity
+import android.content.Context
+import android.content.res.Configuration
 import androidx.annotation.DrawableRes
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.size
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
@@ -16,29 +26,119 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.view.WindowCompat
 import com.mnote.app.R
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-/** Pure AMOLED palette from the reference screenshots. */
-object MalColors {
-    val Bg = Color(0xFF000000)
-    val Surface = Color(0xFF1C1C1E)
-    val SurfaceHigh = Color(0xFF262626)
-    val MenuBg = Color(0xFF2C2C2E)
-    val Border = Color(0xFF3A3A3C)
-    val DividerDashed = Color(0xFF55555A)
-    val TextPrimary = Color(0xFFFFFFFF)
-    val TextSecondary = Color(0xFF9A9AA0)
-    val Accent = Color(0xFFFF6B4A)
-    val FabBg = Color(0xFF3A3A3C)
+/** Light / dark / follow-system appearance, persisted in SharedPreferences. */
+enum class ThemeMode { SYSTEM, LIGHT, DARK }
+
+object ThemePrefs {
+    private const val PREFS = "malnote_settings"
+    private const val KEY_THEME = "theme_mode"
+
+    fun load(context: Context): ThemeMode {
+        val raw = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getString(KEY_THEME, ThemeMode.SYSTEM.name)
+        return runCatching { ThemeMode.valueOf(raw ?: "") }.getOrDefault(ThemeMode.SYSTEM)
+    }
+
+    fun save(context: Context, mode: ThemeMode) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().putString(KEY_THEME, mode.name).apply()
+    }
+
+    fun label(mode: ThemeMode): String = when (mode) {
+        ThemeMode.SYSTEM -> "Theo hệ thống"
+        ThemeMode.LIGHT -> "Sáng"
+        ThemeMode.DARK -> "Tối"
+    }
+
+    fun resolve(mode: ThemeMode, systemDark: Boolean): Boolean = when (mode) {
+        ThemeMode.SYSTEM -> systemDark
+        ThemeMode.LIGHT -> false
+        ThemeMode.DARK -> true
+    }
+
+    fun systemDark(context: Context): Boolean =
+        (context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+            Configuration.UI_MODE_NIGHT_YES
 }
 
-// Plain, highly readable system fonts. Cursive was removed: it lacked proper
-// Vietnamese diacritics and was hard to read on an AMOLED black background.
-// All three families are system fonts (Roboto / Noto), so no font files are
-// bundled and Vietnamese text renders correctly everywhere.
+/** Plain, basic palette: only black / white / grey plus a muted red for errors. */
+data class MalPalette(
+    val bg: Color,
+    val surface: Color,
+    val surfaceHigh: Color,
+    val menuBg: Color,
+    val border: Color,
+    val dividerDashed: Color,
+    val textPrimary: Color,
+    val textSecondary: Color,
+    val accent: Color,
+    val fabBg: Color,
+    val error: Color,
+)
+
+private val DarkPalette = MalPalette(
+    bg = Color(0xFF000000),
+    surface = Color(0xFF1C1C1E),
+    surfaceHigh = Color(0xFF2C2C2E),
+    menuBg = Color(0xFF2C2C2E),
+    border = Color(0xFF3A3A3C),
+    dividerDashed = Color(0xFF55555A),
+    textPrimary = Color(0xFFFFFFFF),
+    textSecondary = Color(0xFF9A9AA0),
+    accent = Color(0xFFEDEDED),
+    fabBg = Color(0xFF2C2C2E),
+    error = Color(0xFFF28B82),
+)
+
+private val LightPalette = MalPalette(
+    bg = Color(0xFFFFFFFF),
+    surface = Color(0xFFF2F2F2),
+    surfaceHigh = Color(0xFFE5E5E5),
+    menuBg = Color(0xFFFFFFFF),
+    border = Color(0xFFD4D4D4),
+    dividerDashed = Color(0xFFC4C4C4),
+    textPrimary = Color(0xFF111111),
+    textSecondary = Color(0xFF5F5F5F),
+    accent = Color(0xFF1A1A1A),
+    fabBg = Color(0xFFE5E5E5),
+    error = Color(0xFFB3261E),
+)
+
+/**
+ * Colors are read through reactive getters so every screen (including open
+ * dialogs/menus) switches between light and dark without being rebuilt.
+ */
+object MalColors {
+    private var palette by mutableStateOf(DarkPalette)
+
+    val Bg: Color get() = palette.bg
+    val Surface: Color get() = palette.surface
+    val SurfaceHigh: Color get() = palette.surfaceHigh
+    val MenuBg: Color get() = palette.menuBg
+    val Border: Color get() = palette.border
+    val DividerDashed: Color get() = palette.dividerDashed
+    val TextPrimary: Color get() = palette.textPrimary
+    val TextSecondary: Color get() = palette.textSecondary
+    val Accent: Color get() = palette.accent
+    val FabBg: Color get() = palette.fabBg
+    val Error: Color get() = palette.error
+
+    val isDark: Boolean get() = palette === DarkPalette
+
+    fun applyDark(dark: Boolean) {
+        val next = if (dark) DarkPalette else LightPalette
+        if (palette !== next) palette = next
+    }
+}
+
+// Plain, highly readable system fonts (Roboto / Noto) with full Vietnamese
+// support. No bundled font files and no cursive handwriting font.
 private val Typography = Typography(
     displayLarge = TextStyle(
         fontFamily = FontFamily.SansSerif,
@@ -61,19 +161,40 @@ private val Typography = Typography(
 )
 
 @Composable
-fun MalNoteTheme(content: @Composable () -> Unit) {
-    MaterialTheme(
-        colorScheme = darkColorScheme(
-            primary = MalColors.Accent,
-            background = MalColors.Bg,
-            surface = MalColors.Surface,
-            surfaceVariant = MalColors.SurfaceHigh,
-            onBackground = MalColors.TextPrimary,
-            onSurface = MalColors.TextPrimary,
-        ),
-        typography = Typography,
-        content = content,
-    )
+fun MalNoteTheme(themeMode: ThemeMode, content: @Composable () -> Unit) {
+    val dark = ThemePrefs.resolve(themeMode, isSystemInDarkTheme())
+    SideEffect { MalColors.applyDark(dark) }
+
+    val view = LocalView.current
+    SideEffect {
+        val window = (view.context as? Activity)?.window ?: return@SideEffect
+        WindowCompat.getInsetsController(window, view).apply {
+            isAppearanceLightStatusBars = !dark
+            isAppearanceLightNavigationBars = !dark
+        }
+    }
+
+    val scheme = if (dark) {
+        darkColorScheme(
+            primary = DarkPalette.accent,
+            background = DarkPalette.bg,
+            surface = DarkPalette.surface,
+            surfaceVariant = DarkPalette.surfaceHigh,
+            onBackground = DarkPalette.textPrimary,
+            onSurface = DarkPalette.textPrimary,
+        )
+    } else {
+        lightColorScheme(
+            primary = LightPalette.accent,
+            background = LightPalette.bg,
+            surface = LightPalette.surface,
+            surfaceVariant = LightPalette.surfaceHigh,
+            onBackground = LightPalette.textPrimary,
+            onSurface = LightPalette.textPrimary,
+        )
+    }
+
+    MaterialTheme(colorScheme = scheme, typography = Typography, content = content)
 }
 
 /** All functional icons are vector drawables — no emoji as icons. */
@@ -125,4 +246,5 @@ object MalIcons {
     val Mic = R.drawable.ic_mic
     val Music = R.drawable.ic_music
     val Draw = R.drawable.ic_draw
+    val Close = R.drawable.ic_close
 }

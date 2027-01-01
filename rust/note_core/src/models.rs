@@ -130,6 +130,13 @@ pub struct NoteDetail {
     pub folder_id: Option<String>,
     pub is_starred: bool,
     pub template: String,
+    /// Note-level text format (persisted so formatting survives reopening).
+    pub font_size: i64,
+    /// sans | serif | mono
+    pub font_family: String,
+    /// start | center | end
+    pub text_align: String,
+    pub is_bold: bool,
     pub page_count: i64,
     pub created_at: i64,
     pub updated_at: i64,
@@ -145,12 +152,33 @@ pub struct ListResult {
     pub has_more: bool,
 }
 
+fn default_font_size() -> i64 {
+    17
+}
+
+fn default_font_family() -> String {
+    "sans".into()
+}
+
+fn default_text_align() -> String {
+    "start".into()
+}
+
 /// On-disk payload of a `.mnote` file (ZIP: manifest.json + note.json + media/).
+/// Format fields use serde defaults so old v1 packages still import.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PackageNote {
     pub title: String,
     pub is_starred: bool,
     pub template: String,
+    #[serde(default = "default_font_size")]
+    pub font_size: i64,
+    #[serde(default = "default_font_family")]
+    pub font_family: String,
+    #[serde(default = "default_text_align")]
+    pub text_align: String,
+    #[serde(default)]
+    pub is_bold: bool,
     pub tags: Vec<String>,
     pub pages: Vec<PackagePage>,
     pub attachments: Vec<PackageAttachment>,

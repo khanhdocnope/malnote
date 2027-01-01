@@ -26,6 +26,8 @@ jobs:
     name: Android build (Rust .so + UniFFI + Gradle)
     needs: rust-test
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
 
@@ -40,23 +42,38 @@ jobs:
         with:
           packages: 'platform-tools platforms;android-35 build-tools;35.0.0 ndk;27.2.12479018'
 
-      - name: Setup Rust (Android target)
+      - name: Setup Rust (Android targets)
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-linux-android
+          targets: aarch64-linux-android, armv7-linux-androideabi
 
-      - name: Build libnote_core.so for arm64-v8a
+      - name: Build libnote_core.so for arm64-v8a and armeabi-v7a
         run: |
           NDK="$ANDROID_HOME/ndk/27.2.12479018"
-          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android35-clang"
-          export CC_aarch64_linux_android="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android35-clang"
-          export CXX_aarch64_linux_android="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android35-clang++"
-          export AR_aarch64_linux_android="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar"
+          BIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          # 16 KB ELF segment alignment for Android 15+ 16 KB page devices.
+          export RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384"
+
+          # arm64-v8a, linked against API 26 (minSdk) so older phones load it.
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$BIN/aarch64-linux-android26-clang"
+          export CC_aarch64_linux_android="$BIN/aarch64-linux-android26-clang"
+          export CXX_aarch64_linux_android="$BIN/aarch64-linux-android26-clang++"
+          export AR_aarch64_linux_android="$BIN/llvm-ar"
           cargo build --release --lib --target aarch64-linux-android --manifest-path rust/note_core/Cargo.toml
-          SO="$(find . -path '*aarch64-linux-android/release/libnote_core.so' | head -n 1)"
-          echo "built: $SO"
           mkdir -p android/app/src/main/jniLibs/arm64-v8a
-          cp "$SO" android/app/src/main/jniLibs/arm64-v8a/libnote_core.so
+          cp rust/note_core/target/aarch64-linux-android/release/libnote_core.so \
+             android/app/src/main/jniLibs/arm64-v8a/libnote_core.so
+
+          # armeabi-v7a for 32-bit Android phones.
+          export CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER="$BIN/armv7a-linux-androideabi26-clang"
+          export CC_armv7_linux_androideabi="$BIN/armv7a-linux-androideabi26-clang"
+          export CXX_armv7_linux_androideabi="$BIN/armv7a-linux-androideabi26-clang++"
+          export AR_armv7_linux_androideabi="$BIN/llvm-ar"
+          cargo build --release --lib --target armv7-linux-androideabi --manifest-path rust/note_core/Cargo.toml
+          mkdir -p android/app/src/main/jniLibs/armeabi-v7a
+          cp rust/note_core/target/armv7-linux-androideabi/release/libnote_core.so \
+             android/app/src/main/jniLibs/armeabi-v7a/libnote_core.so
+          ls -la android/app/src/main/jniLibs/*/
 
       - name: Generate UniFFI Kotlin bindings
         run: |
@@ -76,6 +93,32 @@ jobs:
           grep -R "^package" "$GITHUB_WORKSPACE/android/app/src/main/java/uniffi" 2>/dev/null | head -5 || true
           test -n "$(find "$GITHUB_WORKSPACE/android/app/src/main/java/uniffi" -name '*.kt' 2>/dev/null | head -n 1)"
 
+      - name: Restore or create stable debug keystore
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Every runner starts with a fresh ~/.android/debug.keystore, which
+          # would make each build un-installable over the previous one. Reuse
+          # one debug keystore stored as a release asset instead (debug key
+          # only, not a secret).
+          mkdir -p android/keystore
+          gh release download signing-key --pattern debug.keystore \
+            --dir android/keystore --repo "$GITHUB_REPOSITORY" 2>/dev/null || true
+          if [ ! -f android/keystore/debug.keystore ]; then
+            keytool -genkeypair -keystore android/keystore/debug.keystore \
+              -storepass android -alias androiddebugkey -keypass android \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+            gh release view signing-key --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \
+              gh release create signing-key --repo "$GITHUB_REPOSITORY" \
+                --title "MalNote debug signing key" \
+                --notes "Debug-only keystore so every APK updates over the previous build." \
+                --prerelease
+            gh release upload signing-key android/keystore/debug.keystore \
+              --repo "$GITHUB_REPOSITORY" --clobber
+          fi
+
       - name: Setup Gradle 8.9
         uses: gradle/actions/setup-gradle@v4
         with:
@@ -94,6 +137,20 @@ jobs:
           path: android/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
 
+      - name: Publish APK release (direct .apk download)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp android/app/build/outputs/apk/debug/app-debug.apk malnote-debug.apk
+          if ! gh release view apk-latest --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create apk-latest --repo "$GITHUB_REPOSITORY" \
+              --title "MalNote APK (bản mới nhất)" \
+              --notes "APK debug cho Android 8.0 trở lên (arm64-v8a + armeabi-v7a). Tải file malnote-debug.apk bên dưới và cài trực tiếp (cho phép cài từ nguồn không rõ). Nếu máy đã cài bản cũ ký bằng khóa khác thì gỡ bản cũ trước."
+          fi
+          gh release upload apk-latest malnote-debug.apk \
+            --repo "$GITHUB_REPOSITORY" --clobber
+
       - name: Package source .zip artifact (for Download)
         run: |
           zip -r malnote-source.zip . \
@@ -104,6 +161,7 @@ jobs:
                "android/build/*" \
                "android/.gradle/*" \
                "android/gradle/wrapper/gradle-wrapper.jar" \
+               "android/keystore/*" \
                "android/app/src/main/jniLibs/*" \
                "android/app/src/main/java/uniffi/*"
 

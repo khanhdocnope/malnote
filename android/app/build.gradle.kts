@@ -4,6 +4,8 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+val stableDebugKeystore = rootProject.file("keystore/debug.keystore")
+
 android {
     namespace = "com.mnote.app"
     compileSdk = 35
@@ -12,15 +14,32 @@ android {
         applicationId = "com.mnote.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0"
-        // Only arm64-v8a: keeps the APK small for low-storage devices.
+        versionCode = 2
+        versionName = "0.2.0"
+        // Both ABI variants so 32-bit and 64-bit phones can install the same APK.
         ndk {
-            abiFilters += "arm64-v8a"
+            abiFilters += listOf("arm64-v8a", "armeabi-v7a")
         }
     }
 
+    signingConfigs {
+        if (stableDebugKeystore.exists()) {
+            create("stableDebug") {
+                storeFile = stableDebugKeystore
+                storePassword = "android"
+                keyAlias = "androiddebugkey"
+                keyPassword = "android"
+            }
+        }
+    }
+    val stableDebugSigning = signingConfigs.findByName("stableDebug")
+
     buildTypes {
+        getByName("debug") {
+            if (stableDebugSigning != null) {
+                signingConfig = stableDebugSigning
+            }
+        }
         release {
             isMinifyEnabled = true
             isShrinkResources = true
@@ -42,6 +61,11 @@ android {
         compose = true
     }
     packaging {
+        // Store native libs uncompressed so they stay 16 KB page aligned on
+        // Android 15+ devices with 16 KB memory pages.
+        jniLibs {
+            useLegacyPackaging = false
+        }
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }
