@@ -367,7 +367,7 @@ class NoteRepository(context: Context) {
         try {
             val input = appContext.contentResolver.openInputStream(uri)
                 ?: error("Không mở được tệp đã chọn")
-            input.use { tmp.outputStream().use { it.copyTo(input) } }
+            input.use { src -> tmp.outputStream().use { out -> src.copyTo(out) } }
             core.importMnote(tmp.absolutePath)
         } finally {
             tmp.delete()
